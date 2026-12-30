@@ -1,0 +1,1 @@
+依照本机提供的音频自动编配，使用木吉他实录采样，不是现场录音。单音与松弦：Pettinhouse AcousticGuitar FREE。扫弦：severyn-k, Isolated Guitar Chords Dataset (https://huggingface.co/datasets/severyn-k/isolated-guitar-chords)，CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)，节选独立和弦，裁剪、校准、混合。触弦音效：SpeedY #8399、shatterstars #572480，Freesound，CC0。房间响应：Conner, IR-Library，MIT，截取早期反射。

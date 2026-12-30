@@ -1,0 +1,6 @@
+# Quick analysis, PDF export and rendering with an existing sample bank.
+numpy>=1.26,<3
+scipy>=1.12,<2
+praat-parselmouth>=0.4.4,<0.5
+reportlab>=4.2,<5
+Pillow>=10
