@@ -1,0 +1,32 @@
+[package]
+name = "guitar-workshop"
+version = "4.0.0"
+edition = "2024"
+default-run = "guitar"
+
+[[bin]]
+name = "guitar"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bytemuck = "1"
+clap = { version = "4", features = ["derive"] }
+encoding_rs = "0.8"
+libc = "0.2"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFNumber"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGContext", "CGPDFContext", "CGDataConsumer", "CGPDFDocument"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["CTFont", "CTLine", "CTStringAttributes", "objc2-core-graphics"] }
+rayon = "1.11"
+realfft = "3.5"
+regex = "1"
+rustfft = "6.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+signal-hook = "0.3"
+tempfile = "3"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+hound = "3.5"
+rand = "0.9"

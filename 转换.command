@@ -2,15 +2,17 @@
 set -eu
 base="${0:A:h}"
 if (( $# == 0 )); then
-  exec /usr/bin/open "$base/木吉他工坊.app"
+  if [[ ! -d "$base/GuitarWorkshop.app" ]]; then
+    echo '找不到 GuitarWorkshop.app。请先在项目目录运行 ./build.command。' >&2
+    exit 1
+  fi
+  exec /usr/bin/open "$base/GuitarWorkshop.app"
 fi
-export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
-runtime="$base/work"
-if [[ ! -x "$runtime/venv/bin/python" ]]; then
-  echo '本机转换环境未找到。请按 README.md 在项目目录内创建 work/venv。' >&2
+export GUITAR_ROOT="$base"
+cli="$base/target/release/guitar"
+if [[ ! -x "$cli" ]]; then
+  echo '找不到 Rust 转换程序。请先在项目目录运行 ./build.command --cli-only。' >&2
   exit 1
 fi
-export TMPDIR="$runtime/studio/tmp"
-mkdir -p "$TMPDIR"
-exec "$runtime/venv/bin/python" -B -u "$base/引擎/guitar.py" "$@"
+exec "$cli" "$@"

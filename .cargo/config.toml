@@ -1,0 +1,7 @@
+[env]
+# Recent Apple Clang rejects the is_arithmetic specialization in
+# libtorch 2.7's c10/util/strong_type.h while compiling torch-sys.
+CXXFLAGS = "-Wno-invalid-specialization"
+LIBTORCH = { value = "work/libtorch", relative = true }
+# The worker's test executables are outside its installed rpath.
+DYLD_LIBRARY_PATH = { value = "work/libtorch/lib", relative = true }

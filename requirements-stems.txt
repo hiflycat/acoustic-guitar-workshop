@@ -1,3 +1,0 @@
--r requirements.txt
-# Optional offline six-stem analysis (requires a separate local model file).
-demucs==4.1.0

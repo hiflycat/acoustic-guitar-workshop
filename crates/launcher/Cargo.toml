@@ -1,0 +1,37 @@
+[package]
+name = "guitar-workshop-launcher"
+version = "4.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "GuitarWorkshop"
+path = "src/main.rs"
+
+[dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSArray", "NSAttributedString", "NSDictionary", "NSGeometry",
+    "NSIndexSet", "NSNotification", "NSObject", "NSString", "NSURL",
+] }
+objc2-uniform-type-identifiers = "0.3"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "block2", "objc2-core-foundation", "objc2-uniform-type-identifiers",
+    "NSAccessibilityProtocols", "NSAlert", "NSAppearance", "NSApplication",
+    "NSAttributedString", "NSBezierPath", "NSBitmapImageRep", "NSBox", "NSButton", "NSButtonCell",
+    "NSCell", "NSColor", "NSControl", "NSCursor", "NSDragging", "NSEvent",
+    "NSFont", "NSFontDescriptor", "NSGraphics", "NSImageRep", "NSMenu", "NSMenuItem",
+    "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPasteboard", "NSPasteboardItem",
+    "NSPopUpButton", "NSProgressIndicator", "NSResponder", "NSRunningApplication", "NSSavePanel",
+    "NSScrollView", "NSSegmentedCell", "NSSegmentedControl", "NSStringDrawing",
+    "NSTableColumn", "NSTableView", "NSText", "NSTextField",
+    "NSUserInterfaceItemIdentification", "NSView", "NSWindow", "NSWorkspace",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

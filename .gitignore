@@ -4,6 +4,8 @@
 /venv/
 /build/
 /dist/
+target/
+*.dylib
 *.app/
 *.iconset/
 *.icns
@@ -17,6 +19,8 @@
 /assets/private/
 # Never include recordings, lyrics, exported scores or charts.
 /成品/
+/exports/
+/outputs/
 *.mp3
 *.wav
 *.m4a
