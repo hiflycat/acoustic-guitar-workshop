@@ -34,7 +34,7 @@ class Action: NSButton {
         (solid ? (isHighlighted ? ink : leaf) : (isHighlighted ? color(0xE2E9DF) : paper)).setFill(); button.fill()
         if !solid { color(0xCCD5C9).setStroke();button.lineWidth = 1;button.stroke() }
         let style:[NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize:solid ? 14 : 13, weight:.semibold),
-            .foregroundColor:solid ? NSColor.white : leaf]
+            .foregroundColor:solid ? NSColor.white : (isEnabled ? leaf : quiet.withAlphaComponent(0.5))]
         let text = title as NSString; let size = text.size(withAttributes:style)
         text.draw(at:NSPoint(x:(bounds.width-size.width)/2,y:(bounds.height-size.height)/2),withAttributes:style)
         if window?.firstResponder === self { NSColor.keyboardFocusIndicatorColor.setStroke();button.lineWidth=2;button.stroke() }
@@ -91,19 +91,221 @@ class Landing: NSView {
     override func mouseDown(with event:NSEvent){if enabled{choose?()}}
 }
 
+private func tableBox(_ parent:NSView, _ table:NSTableView, _ frame:NSRect, _ columns:[(String,CGFloat)]) {
+    let scroll=NSScrollView(frame:frame)
+    scroll.borderType = .bezelBorder
+    scroll.hasVerticalScroller=true
+    table.usesAlternatingRowBackgroundColors=true
+    table.rowHeight=29
+    table.style = .plain
+    for (i, spec) in columns.enumerated() {
+        let col=NSTableColumn(identifier:NSUserInterfaceItemIdentifier(String(i)))
+        col.title=spec.0;col.width=spec.1;col.resizingMask=[]
+        table.addTableColumn(col)
+    }
+    scroll.documentView=table
+    parent.addSubview(scroll)
+}
+
+private struct Job {
+    enum State { case waiting, active, done, failed, stopped }
+    let source:URL
+    var state:State = .waiting
+    var progress=0
+    var message="等待转换"
+    var folder:URL?
+}
+
+private final class JobList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    let panel=NSPanel(contentRect:NSRect(x:0,y:0,width:610,height:370),
+                      styleMask:[.titled,.closable],backing:.buffered,defer:false)
+    let table=NSTableView()
+    private let retry=NSButton()
+    private let open=NSButton()
+    private let info=NSTextField(wrappingLabelWithString:"")
+    var retryItem:((Int)->Void)?
+    var jobs=[Job]()
+    var busy=false
+    override init(){
+        super.init()
+        panel.title="转换任务";panel.isReleasedWhenClosed=false;panel.isFloatingPanel=true
+        let page=panel.contentView!
+        tableBox(page,table,NSRect(x:16,y:87,width:578,height:267),
+                 [("文件",189),("进度",64),("状态",292)])
+        table.delegate=self;table.dataSource=self
+        info.frame=NSRect(x:20,y:10,width:354,height:65)
+        info.font = .systemFont(ofSize:12);info.textColor=quiet
+        info.maximumNumberOfLines=4;page.addSubview(info)
+        for (button,x,title,action) in [(retry,380,"重试所选",#selector(retrySelection)),
+                                        (open,490,"查看成品",#selector(openSelection))] {
+            button.frame=NSRect(x:x,y:26,width:105,height:32)
+            button.bezelStyle = .rounded;button.title=title;button.target=self;button.action=action
+            page.addSubview(button)
+        }
+        panel.center()
+    }
+    func numberOfRows(in tableView:NSTableView)->Int {jobs.count}
+    func tableView(_ tableView:NSTableView,viewFor column:NSTableColumn?,row:Int)->NSView? {
+        let job=jobs[row]
+        let text=[job.source.lastPathComponent,"\(job.progress)%",job.message][Int(column!.identifier.rawValue)!]
+        let cell=NSTextField(labelWithString:text)
+        cell.lineBreakMode = .byTruncatingMiddle
+        cell.toolTip=column==table.tableColumns.first ? job.source.path : job.message
+        if job.state == .failed {cell.textColor = .systemRed}
+        return cell
+    }
+    func tableViewSelectionDidChange(_ notification:Notification){selection()}
+    private func selection(){
+        let i=table.selectedRow
+        guard jobs.indices.contains(i) else {
+            info.stringValue=jobs.isEmpty ? "导入文件后，这里会显示每首的进度。" : "选择一首查看详情。"
+            open.isEnabled=false;retry.isEnabled=false;return
+        }
+        let job=jobs[i]
+        info.stringValue=job.message;info.toolTip=job.source.path+"\n"+job.message
+        open.isEnabled=job.folder != nil
+        retry.isEnabled = !busy && (job.state == .failed || job.state == .stopped)
+    }
+    func refresh(_ index:Int?=nil){
+        if let i=index, table.numberOfRows==jobs.count {
+            table.reloadData(forRowIndexes:IndexSet(integer:i),columnIndexes:IndexSet(integersIn:0..<3))
+        } else { table.reloadData() }
+        selection()
+    }
+    func show(){
+        refresh()
+        if !jobs.isEmpty && table.selectedRow < 0 {
+            table.selectRowIndexes(IndexSet(integer:jobs.firstIndex{$0.state == .failed} ?? 0),
+                                   byExtendingSelection:false)
+        }
+        panel.makeKeyAndOrderFront(nil)
+    }
+    @objc private func openSelection(){
+        let i=table.selectedRow
+        if jobs.indices.contains(i),let url=jobs[i].folder {NSWorkspace.shared.open(url)}
+    }
+    @objc private func retrySelection(){
+        if retry.isEnabled {retryItem?(table.selectedRow)}
+    }
+}
+
+private final class ChartEditor: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+    private let table=NSTableView()
+    private let mode=NSSegmentedControl(labels:["逐拍和弦","旋律音高"],trackingMode:.selectOne,target:nil,action:nil)
+    private let tempo=NSTextField()
+    private let help=NSTextField(labelWithString:"")
+    private let rows:[[[String:Any]]]
+    private let originalTempo:Double
+    private var changes=[[Int:String](),[Int:String]()]
+    let view=NSView(frame:NSRect(x:0,y:0,width:442,height:365))
+
+    init?(_ url:URL){
+        guard let size=try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<=9_000_000,
+              let data=try? Data(contentsOf:url),
+              let chart=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+              let beats=chart["beats"] as? [[String:Any]],(2..<7000).contains(beats.count),
+              let notes=chart["melody"] as? [[String:Any]],notes.count<=16000,
+              let speed=chart["bpm"] as? Double,speed.isFinite,
+              beats.allSatisfy({$0["chord"] is String && $0["t"] is Double}),
+              notes.allSatisfy({$0["midi"] is Int && $0["t"] is Double}) else {return nil}
+        rows=[beats,notes];originalTempo=speed
+        super.init()
+        mode.frame=NSRect(x:0,y:327,width:216,height:32)
+        mode.selectedSegment=0;mode.target=self;mode.action=#selector(switchPart)
+        mode.setEnabled(!notes.isEmpty,forSegment:1);view.addSubview(mode)
+        label(view,"速度 BPM",NSRect(x:251,y:331,width:80,height:22),13,ink)
+        tempo.frame=NSRect(x:339,y:330,width:99,height:25)
+        tempo.stringValue=String(speed);tempo.setAccessibilityLabel("编配速度 BPM")
+        view.addSubview(tempo)
+        help.frame=NSRect(x:0,y:294,width:442,height:22);help.textColor=quiet
+        help.font = .systemFont(ofSize:12);view.addSubview(help)
+        tableBox(view,table,NSRect(x:0,y:30,width:442,height:258),
+                 [("序号",62),("起点（秒）",112),("原值",111),("修改为",122)])
+        table.dataSource=self;table.delegate=self
+        label(view,"调速会同步移动节拍、旋律和歌词。导出副本，保留原文件。",
+              NSRect(x:0,y:1,width:442,height:20),12,quiet)
+        switchPart()
+    }
+    @objc private func switchPart(){
+        let part=mode.selectedSegment
+        help.stringValue=part==0
+            ? "输入和弦，如 C、F#m、Bb、G7、Am7。用 - 表示休止。"
+            : "输入 MIDI 音高 40 至 78。加 1 升高半音，减 1 降低半音。"
+        table.reloadData();table.scrollRowToVisible(0)
+    }
+    func numberOfRows(in tableView:NSTableView)->Int {rows[mode.selectedSegment].count}
+    func tableView(_ tableView:NSTableView,viewFor column:NSTableColumn?,row:Int)->NSView? {
+        let part=mode.selectedSegment, item=rows[part][row]
+        let original=part==0 ? item["chord"] as! String : String(item["midi"] as! Int)
+        switch column?.identifier.rawValue {
+        case "0":return NSTextField(labelWithString:String(row+1))
+        case "1":return NSTextField(labelWithString:String(format:"%.3f",item["t"] as! Double))
+        case "2":return NSTextField(labelWithString:original)
+        default:
+            let field=NSTextField(string:changes[part][row] ?? "")
+            field.placeholderString=original;field.tag=part*20000+row;field.delegate=self
+            field.setAccessibilityLabel("第 \(row+1) \(part==0 ? "拍和弦" : "个旋律音高")")
+            return field
+        }
+    }
+    func controlTextDidChange(_ obj:Notification){
+        guard let field=obj.object as? NSTextField else{return}
+        let value=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        changes[field.tag/20000][field.tag%20000]=value.isEmpty ? nil : value
+    }
+    func arguments() throws -> [String] {
+        func error(_ text:String)->NSError {
+            NSError(domain:"GuitarWorkshop",code:1,userInfo:[NSLocalizedDescriptionKey:text])
+        }
+        guard let value=Double(tempo.stringValue),(20...320).contains(value) else {
+            throw error("请输入 20 至 320 之间的速度。")
+        }
+        var args=value==originalTempo ? [] : ["--tempo",String(value)]
+        for part in 0...1 {
+            for i in changes[part].keys.sorted() {
+                let edit=changes[part][i]!
+                if part==0 {
+                    let pattern="^(?:[A-Ga-g]|[ACDFGacdfg]#|[ABDEGabdeg]b)m?7?$"
+                    if edit != "-" && edit.range(of:pattern,options:.regularExpression)==nil {
+                        throw error("第 \(i+1) 拍和弦不适用于此编配。")
+                    }
+                } else if !(40...78).contains(Int(edit) ?? -1) {
+                    throw error("第 \(i+1) 个音的 MIDI 音高超出范围。")
+                }
+                args += [part==0 ? "--chord" : "--note","\(i+1)=\(edit)"]
+            }
+        }
+        return args
+    }
+    #if VERIFY
+    func exerciseEdits(){
+        tempo.stringValue="96"
+        for (part,index,value) in [(0,0,"G"),(1,1,"66")] {
+            mode.selectedSegment=part;switchPart()
+            let field=table.view(atColumn:3,row:index,makeIfNecessary:true) as! NSTextField
+            field.stringValue=value
+            controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:field))
+        }
+    }
+    #endif
+}
+
 class Workshop: NSObject, NSApplicationDelegate {
     private var window:NSWindow!
-    // Finder may move the launcher; prefer its siblings, then the original project.
-    private let base:URL = {
-        let sibling = Bundle.main.bundleURL.deletingLastPathComponent()
-        if FileManager.default.isExecutableFile(atPath:sibling.appendingPathComponent("转换.command").path) { return sibling }
-        if let stored = Bundle.main.object(forInfoDictionaryKey:"GuitarProject") as? String {
-            return URL(fileURLWithPath:stored,isDirectory:true)
-        }
-        return sibling
-    }()
-    private let drop = Landing(frame:NSRect(x:28,y:345,width:514,height:217))
-    private let meter=NSProgressIndicator(frame:NSRect(x:54,y:76,width:406,height:10))
+    private let base = Bundle.main.bundleURL.deletingLastPathComponent()
+    private let drop = Landing(frame:NSRect(x:28,y:383,width:514,height:201))
+    private let meter=NSProgressIndicator(frame:NSRect(x:54,y:62,width:406,height:10))
+    private let tempo=NSTextField()
+    private let length=NSPopUpButton(frame:.zero,pullsDown:false)
+    private let offset=NSTextField()
+    private var resources:NSTextField!, editButton:Action!, fullButton:Action!
+    private let tasks=JobList()
+    private var batchFiles=[URL]()
+    private var batchEdits=[String]()
+    private var retryIndex:Int?
+    private var checking=true
+    private var hasStems=false
+    private var canExportFull=false
     private let style=NSSegmentedControl(labels:["指弹与扫弦","纯指弹","加强扫弦"],trackingMode:.selectOne,target:nil,action:nil)
     private let fingers=NSSegmentedControl(labels:["轻一些","自然","更明显"],trackingMode:.selectOne,target:nil,action:nil)
     private let keyMenu=NSPopUpButton(frame:.zero,pullsDown:false)
@@ -142,21 +344,41 @@ class Workshop: NSObject, NSApplicationDelegate {
     }
     func applicationDidFinishLaunching(_ notification:Notification) {
         NSApp.appearance=NSAppearance(named:.aqua);menu()
-        window=NSWindow(contentRect:NSRect(x:0,y:0,width:570,height:659),styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView], backing:.buffered,defer:false)
+        window=NSWindow(contentRect:NSRect(x:0,y:0,width:570,height:688),styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView], backing:.buffered,defer:false)
         window.isReleasedWhenClosed=false;window.title="木吉他工坊";window.titleVisibility = .hidden
         window.titlebarAppearsTransparent=true;window.backgroundColor=canvas;window.isMovableByWindowBackground=true
         window.center();let page=window.contentView!
-        label(page,"木吉他工坊",NSRect(x:31,y:582,width:240,height:38),26,ink,.bold)
-        label(page,"本地转换  /  音频不上传",NSRect(x:294,y:587,width:245,height:21),12,quiet,.medium,.right)
-        page.addSubview(drop);drop.addSubview(Rosette(frame:NSRect(x:171,y:138,width:172,height:64)))
-        heading=label(drop,"把 MP3 拖到这里",NSRect(x:18,y:102,width:478,height:32),21,ink,.semibold,.center)
-        hint=label(drop,"自动匹配同名 LRC，也可以将歌词和音频一起拖入",NSRect(x:18,y:79,width:478,height:20),13,quiet,.regular,.center)
-        chooseButton=Action("选择音频…",frame:NSRect(x:185,y:21,width:144,height:43),target:self,action:#selector(selectFiles))
+        label(page,"木吉他工坊",NSRect(x:31,y:624,width:220,height:38),26,ink,.bold)
+        resources=label(page,"正在检查本机音色与分轨配置…",NSRect(x:32,y:594,width:510,height:22),12,quiet)
+        editButton=Action("校正编配…",frame:NSRect(x:327,y:623,width:108,height:36),target:self,action:#selector(editChart),solid:false)
+        editButton.isEnabled=false
+        page.addSubview(editButton)
+        page.addSubview(Action("任务列表",frame:NSRect(x:443,y:623,width:99,height:36),target:self,action:#selector(showJobs),solid:false))
+        tasks.retryItem={ [weak self] index in self?.retry(index) }
+        page.addSubview(drop);drop.addSubview(Rosette(frame:NSRect(x:171,y:124,width:172,height:64)))
+        heading=label(drop,"拖入音频或编配文件",NSRect(x:18,y:94,width:478,height:31),20,ink,.semibold,.center)
+        hint=label(drop,"自动匹配同名 LRC，也可以将歌词和音频一起拖入",NSRect(x:18,y:69,width:478,height:20),13,quiet,.regular,.center)
+        chooseButton=Action("选择音频…",frame:NSRect(x:185,y:17,width:144,height:39),target:self,action:#selector(selectFiles))
         drop.addSubview(chooseButton);drop.choose={ [weak self] in self?.selectFiles() }
         drop.receive={ [weak self] urls in self?.start(urls) }
-        cancelButton=Action("停止转换",frame:NSRect(x:204,y:16,width:106,height:37),target:self,action:#selector(stop),solid:false)
+        fullButton=Action("导出整首…",frame:NSRect(x:267,y:17,width:130,height:39),target:self,action:#selector(exportFull),solid:false)
+        drop.addSubview(fullButton);fullButton.isHidden=true
+        cancelButton=Action("停止转换",frame:NSRect(x:204,y:14,width:106,height:36),target:self,action:#selector(stop),solid:false)
         drop.addSubview(cancelButton);cancelButton.isHidden=true
         meter.isIndeterminate=false;meter.minValue=0;meter.maxValue=100;meter.isHidden=true;drop.addSubview(meter)
+        label(page,"转换范围",NSRect(x:31,y:338,width:86,height:23),14,ink,.semibold)
+        length.frame=NSRect(x:135,y:331,width:137,height:36)
+        length.controlSize = .large;length.addItems(withTitles:["整首","试听 15 秒","试听 30 秒"])
+        length.target=self;length.action=#selector(settingsChanged)
+        length.setAccessibilityLabel("转换范围");page.addSubview(length)
+        label(page,"起点（秒）",NSRect(x:284,y:338,width:70,height:23),13,ink)
+        offset.frame=NSRect(x:348,y:334,width:64,height:29);offset.placeholderString="0"
+        offset.controlSize = .large;offset.isEnabled=false;offset.setAccessibilityLabel("试听起点（秒）")
+        page.addSubview(offset)
+        label(page,"BPM",NSRect(x:427,y:338,width:36,height:23),13,ink)
+        tempo.frame=NSRect(x:466,y:334,width:74,height:29);tempo.controlSize = .large
+        tempo.placeholderString="自动";tempo.setAccessibilityLabel("原录音速度 BPM")
+        tempo.toolTip="原录音节拍提示 45 至 200。已有编配请用「校正编配」调速。";page.addSubview(tempo)
         label(page,"编配方式",NSRect(x:31,y:295,width:86,height:23),14,ink,.semibold)
         style.frame=NSRect(x:135,y:288,width:407,height:36);style.selectedSegment=0;style.controlSize = .large
         style.segmentDistribution = .fillEqually;page.addSubview(style)
@@ -187,11 +409,11 @@ class Workshop: NSObject, NSApplicationDelegate {
         includeLyrics.state = .on;includeLyrics.frame=NSRect(x:139,y:104,width:125,height:26)
         includeLyrics.toolTip="优先读取和音频一起拖入的 LRC，也会查找同目录的同名 LRC 或编配里的歌词。没有歌词时仍然出谱。"
         page.addSubview(includeLyrics)
-        lossless.frame=NSRect(x:270,y:104,width:147,height:26);lossless.toolTip="演奏版额外导出 24 位、48 kHz FLAC。"
+        lossless.frame=NSRect(x:270,y:104,width:147,height:26);lossless.toolTip="将同一份音频另存为 24 位、48 kHz FLAC。"
         quick.frame=NSRect(x:428,y:104,width:114,height:26);quick.toolTip="不分离人声和乐器，适合快速预览。正常转换请勿勾选。"
         page.addSubview(lossless);page.addSubview(quick)
         let rule=NSBox(frame:NSRect(x:31,y:88,width:508,height:1));rule.boxType = .separator;page.addSubview(rule)
-        report=label(page,"演奏版 + 伴奏版 + 吉他谱",NSRect(x:31,y:48,width:314,height:24),14,ink,.semibold)
+        report=label(page,"木吉他音频 + 吉他谱",NSRect(x:31,y:48,width:314,height:24),14,ink,.semibold)
         details=label(page,"和弦图、伴奏六线谱和旋律简谱",NSRect(x:31,y:25,width:324,height:21),12,quiet)
         folderButton=Action("查看成品",frame:NSRect(x:437,y:24,width:105,height:43),target:self,action:#selector(reveal),solid:false)
         playButton=Action("试听",frame:NSRect(x:355,y:24,width:76,height:43),target:self,action:#selector(listen),solid:false)
@@ -200,18 +422,128 @@ class Workshop: NSObject, NSApplicationDelegate {
         page.addSubview(scoreButton);scoreButton.isHidden=true
         page.addSubview(folderButton);page.addSubview(playButton);playButton.isHidden=true
         #if VERIFY
-        testing=true;capture("start")
+        testing=true
+        if ProcessInfo.processInfo.environment["TEST_MINIMAL"]=="1" {
+            checked(["ffmpeg":true,"ffprobe":true,"samples":false,"stems":false])
+            return
+        }
+        #else
+        window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
+        #endif
+        checkResources()
+    }
+    private func checked(_ report:[String:Bool]?){
+        checking=false
+        applyResources(report)
+        #if VERIFY
+        capture("start")
+        if ProcessInfo.processInfo.environment["TEST_QUICK"]=="1" {quick.state = .on}
+        if let value=ProcessInfo.processInfo.environment["TEST_PREVIEW"] {
+            length.selectItem(at:value=="15" ? 1 : 2)
+            offset.stringValue=ProcessInfo.processInfo.environment["TEST_START"] ?? "0"
+        }
         if let key=ProcessInfo.processInfo.environment["TEST_KEY"],let index=keys.firstIndex(of:key){keyMenu.selectItem(at:index)}
         if let mode=ProcessInfo.processInfo.environment["TEST_SCOPE"],let index=Int(mode){scope.selectItem(at:index)}
         if let id=ProcessInfo.processInfo.environment["TEST_SCORE"],let index=Int(id){scoreType.selectedSegment=index}
         if ProcessInfo.processInfo.environment["TEST_PICK"]=="1"{style.selectedSegment=1}
         settingsChanged();capture("selected")
         let args=CommandLine.arguments.dropFirst().map{URL(fileURLWithPath:$0)}
-        if args.isEmpty{NSApp.terminate(nil);return};waiting=args
-        #else
-        window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
+        if args.isEmpty{NSApp.terminate(nil);return}
+        if ProcessInfo.processInfo.environment["TEST_EDIT"]=="1" {
+            let editor=ChartEditor(args[0])!
+            editor.exerciseEdits()
+            let edits=try! editor.arguments()
+            precondition(edits==["--tempo","96.0","--chord","1=G","--note","2=66"])
+            start(args,corrections:edits);return
+        }
+        waiting=args
         #endif
         drainQueue()
+    }
+    private func checkResources(){
+        let launcher=base.appendingPathComponent("转换.command")
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+            let check=Process(),pipe=Pipe()
+            check.executableURL=launcher;check.arguments=["--check"]
+            check.standardOutput=pipe;check.standardError=FileHandle.nullDevice
+            var report:[String:Bool]?
+            do {
+                try check.run()
+                let bytes=pipe.fileHandleForReading.readDataToEndOfFile()
+                check.waitUntilExit()
+                report=try JSONSerialization.jsonObject(with:bytes) as? [String:Bool]
+            } catch {report=nil}
+            let result=report
+            DispatchQueue.main.async { self?.checked(result) }
+        }
+    }
+    private func applyResources(_ report:[String:Bool]?){
+        editButton.isEnabled=true
+        guard let report=report else {
+            resources.stringValue="无法启动本地引擎，请按使用说明检查 Python 环境。";return
+        }
+        let decoder=report["ffmpeg"]==true
+        let audio=decoder && report["samples"]==true && report["ffprobe"]==true
+        hasStems=report["stems"]==true
+        scope.autoenablesItems=false
+        scope.item(at:0)?.isEnabled=audio
+        scope.item(at:2)?.isEnabled=audio
+        if !audio {scope.selectItem(at:1)}
+        if !hasStems {quick.state = .on}
+        quick.isEnabled=hasStems
+        if !decoder {
+            resources.stringValue="未找到 FFmpeg。可用已有编配导出吉他谱。"
+        } else {
+            let bank=audio ? "音频导出可用" : (report["samples"]==true ? "缺少 ffprobe，仅出谱" : "缺少音色库，仅出谱")
+            resources.stringValue="本地处理，音频不上传。  \(bank) · \(hasStems ? "可分轨" : "无分轨模型，使用快速试编")"
+        }
+        resources.toolTip=resources.stringValue
+        settingsChanged()
+    }
+    @objc private func showJobs(){tasks.show()}
+    @objc private func exportFull(){
+        guard process==nil,!choosing,!batchFiles.isEmpty else{return}
+        length.selectItem(at:0);settingsChanged()
+        start(batchFiles)
+    }
+    @objc private func editChart(){
+        guard process==nil,!choosing else{return}
+        let picker=NSOpenPanel()
+        picker.allowedContentTypes=[.json];picker.prompt="校正编配"
+        picker.directoryURL=output ?? destination
+        picker.message="选择编配 JSON。校正后另存到新的歌曲文件夹。"
+        choosing=true
+        picker.beginSheetModal(for:window){ [weak self] answer in
+            DispatchQueue.main.async {
+                guard let self=self else{return}
+                self.choosing=false
+                guard answer == .OK,let url=picker.url else{self.drainQueue();return}
+                self.correct(url)
+            }
+        }
+    }
+    private func correct(_ url:URL){
+        guard let editor=ChartEditor(url) else {
+            alert("无法读取编配。请选择工坊导出的编配 JSON。");drainQueue();return
+        }
+        let dialog=NSAlert()
+        dialog.messageText="校正编配"
+        dialog.informativeText=url.deletingLastPathComponent().lastPathComponent+" / "+url.lastPathComponent
+        dialog.accessoryView=editor.view
+        dialog.addButton(withTitle:"选择导出目录…");dialog.addButton(withTitle:"取消")
+        choosing=true
+        while dialog.runModal() == .alertFirstButtonReturn {
+            do {
+                let args=try editor.arguments()
+                choosing=false;length.selectItem(at:0);settingsChanged()
+                start([url],corrections:args);return
+            } catch {dialog.informativeText=error.localizedDescription}
+        }
+        choosing=false;drainQueue()
+    }
+    private func retry(_ index:Int){
+        guard process==nil,!choosing,tasks.jobs.indices.contains(index) else{return}
+        picked(destination,for:batchFiles,corrections:batchEdits,retry:index)
     }
     func application(_ sender:NSApplication,open urls:[URL]) {
         if window==nil { waiting+=urls;return }
@@ -234,7 +566,12 @@ class Workshop: NSObject, NSApplicationDelegate {
     }
     @objc func settingsChanged(){
         let withScore = process==nil && scope.indexOfSelectedItem != 2
-        includeLyrics.isEnabled=withScore;scoreType.isEnabled=withScore
+        includeLyrics.isEnabled=process==nil;scoreType.isEnabled=withScore
+        includeLyrics.title=scope.indexOfSelectedItem==2 ? "保留已有歌词" : "自动加歌词"
+        includeLyrics.toolTip=scope.indexOfSelectedItem==2
+            ? "保留编配已有的歌词。仅导出音频时不会读取外部 LRC。"
+            : "优先读取一起拖入的 LRC，也会查找同名 LRC 或编配里的歌词。没有歌词时仍然出谱。"
+        offset.isEnabled=process==nil && length.indexOfSelectedItem != 0
         lossless.isEnabled = process==nil && scope.indexOfSelectedItem != 1
         if scope.indexOfSelectedItem == 1 {lossless.state = .off}
         guard process==nil, output==nil else{return}
@@ -242,8 +579,8 @@ class Workshop: NSObject, NSApplicationDelegate {
         let kind=scoreType.selectedSegment
         let name=["弹唱谱","旋律六线谱","双吉他谱"][kind]
         let desc=["和弦图、伴奏六线谱和旋律简谱","主旋律的弦号、品位、节奏和演奏技巧","旋律和伴奏分别用两行六线谱表示"][kind]
-        report.stringValue=["演奏版 + 伴奏版 + "+name,name+" PDF","演奏版 + 伴奏版"][mode]
-        details.stringValue=mode==2 ? "320 kbps MP3  ·  保留编配文件" : desc
+        report.stringValue=["木吉他音频 + "+name,name+" PDF","木吉他音频"][mode]
+        details.stringValue=mode==2 ? "一份 MP3  ·  320 kbps  ·  保留编配文件" : desc
     }
     @objc func readScore(){
         guard let url=output else{return}
@@ -266,16 +603,22 @@ class Workshop: NSObject, NSApplicationDelegate {
     }
     func busy(_ isBusy:Bool) {
         chooseButton.isHidden=isBusy;cancelButton.isHidden = !isBusy;meter.isHidden = !isBusy
+        fullButton.isHidden=isBusy || !canExportFull
+        chooseButton.frame.origin.x=canExportFull ? 111 : 185
+        editButton.isEnabled = !isBusy
+        length.isEnabled = !isBusy;tempo.isEnabled = !isBusy
+        offset.isEnabled = !isBusy && length.indexOfSelectedItem != 0
+        tasks.busy=isBusy;tasks.refresh()
         cancelButton.isEnabled=true;drop.enabled = !isBusy
-        fingers.isEnabled = !isBusy;style.isEnabled = !isBusy;quick.isEnabled = !isBusy
+        fingers.isEnabled = !isBusy;style.isEnabled = !isBusy;quick.isEnabled = !isBusy && hasStems
         keyMenu.isEnabled = !isBusy;scope.isEnabled = !isBusy
         scoreType.isEnabled = !isBusy && scope.indexOfSelectedItem != 2
-        includeLyrics.isEnabled=scoreType.isEnabled
+        includeLyrics.isEnabled = !isBusy
         lossless.isEnabled = !isBusy && scope.indexOfSelectedItem != 1
-        hint.frame.origin.y=isBusy ? 86:79
+        hint.frame.origin.y=isBusy ? 76:69
     }
     private func drainQueue(){
-        guard process==nil, !choosing, !waiting.isEmpty else {return}
+        guard process==nil, !choosing, !checking, !waiting.isEmpty else {return}
         let files=waiting
         waiting.removeAll()
         start(files)
@@ -283,9 +626,9 @@ class Workshop: NSObject, NSApplicationDelegate {
 
     // All entry points, including Finder and reloaded JSON, go through this
     // sheet. Nothing is rendered or written until the user confirms a folder.
-    private func start(_ urls:[URL]) {
+    private func start(_ urls:[URL],corrections:[String]=[]) {
         guard !urls.isEmpty else {return}
-        if process != nil || choosing {
+        if process != nil || choosing || checking {
             waiting+=urls
             if process != nil {details.stringValue="另有文件等待转换"}
             return
@@ -300,7 +643,10 @@ class Workshop: NSObject, NSApplicationDelegate {
             hint.stringValue="歌词已就绪，请放入对应的音频或编配.json"
             return
         }
-        if lyrics.isEmpty, let selected=pendingLyrics {lyrics.append(selected)}
+        if lyrics.isEmpty, let selected=pendingLyrics,corrections.isEmpty {lyrics.append(selected)}
+        if length.indexOfSelectedItem != 0 && sources.contains(where:{$0.pathExtension.lowercased()=="json"}) {
+            alert("片段试听需要原录音。重弹已有编配时请选择「整首」。");drainQueue();return
+        }
         let items=sources+lyrics
         choosing=true
         let panel=NSOpenPanel()
@@ -321,20 +667,20 @@ class Workshop: NSObject, NSApplicationDelegate {
             print("verified: cancelled before launch");NSApp.terminate(nil);return
         }
         let path=env["TEST_FOLDER"] ?? env["ST"]!+"/score/gui"
-        picked(URL(fileURLWithPath:path,isDirectory:true),for:items)
+        picked(URL(fileURLWithPath:path,isDirectory:true),for:items,corrections:corrections)
         #else
         panel.beginSheetModal(for:window) { [weak self] result in
             let folder = result == .OK ? panel.url : nil
-            DispatchQueue.main.async { self?.picked(folder,for:items) }
+            DispatchQueue.main.async { self?.picked(folder,for:items,corrections:corrections) }
         }
         #endif
     }
 
-    private func picked(_ folder:URL?, for urls:[URL]) {
+    private func picked(_ folder:URL?, for urls:[URL],corrections:[String]=[],retry:Int?=nil) {
         choosing=false
         guard let folder=folder else {
             if pendingLyrics != nil {
-                pendingLyrics=nil;heading.stringValue="把 MP3 拖到这里"
+                pendingLyrics=nil;heading.stringValue="拖入音频或编配文件"
                 hint.stringValue="自动匹配同名 LRC，也可以将歌词和音频一起拖入"
             }
             drainQueue();return
@@ -348,32 +694,57 @@ class Workshop: NSObject, NSApplicationDelegate {
         var args=["--gui","--style",["auto","pick","strum"][style.selectedSegment]]
         args += ["--hands",["0.55","1.0","1.48"][fingers.selectedSegment]]
         args += ["--key",keys[keyMenu.indexOfSelectedItem]]
+        let sources=urls.filter{$0.pathExtension.lowercased() != "lrc"}
+        let active=retry.map{[sources[$0]]} ?? sources
+        let raw=active.contains{$0.pathExtension.lowercased() != "json"}
+        if raw && !tempo.stringValue.isEmpty {
+            guard let bpm=Double(tempo.stringValue),(45...200).contains(bpm) else {
+                alert("原录音速度请留空或填写 45 至 200 之间的 BPM。");drainQueue();return
+            }
+            args += ["--bpm",String(bpm)]
+        }
+        if length.indexOfSelectedItem != 0 && raw {
+            guard let value=Double(offset.stringValue.isEmpty ? "0" : offset.stringValue),
+                  value>=0,value<900 else {alert("起点需要在 0 至 900 秒以内。");drainQueue();return}
+            args += ["--preview",length.indexOfSelectedItem==1 ? "15" : "30","--start",String(value)]
+        }
+        if let i=retry {args += ["--only-index",String(i+1)]}
+        args += corrections
+        if includeLyrics.state != .on {args.append("--no-lyrics")}
         if scope.indexOfSelectedItem != 2 {
             args += ["--score",["song","lead","duo"][scoreType.selectedSegment]]
-            if includeLyrics.state != .on {args.append("--no-lyrics")}
         }
         if scope.indexOfSelectedItem == 0 {args.append("--tab")}
         if scope.indexOfSelectedItem == 1 {args.append("--tab-only")}
         if lossless.state == .on && scope.indexOfSelectedItem != 1 {args.append("--flac")}
         if quick.state == .on {args.append("--quick")}
-        #if VERIFY
-        args.append("--quick")
-        #endif
         args += ["-o",folder.path]
-        p.arguments=args+["--"]+urls.map{$0.path};p.standardOutput=stream;p.standardError=stream
+        p.arguments=args+["--"]+urls.map{$0.path};p.standardOutput=stream
+        p.standardError=FileHandle.standardError
         p.standardInput=FileHandle.nullDevice;p.currentDirectoryURL=base
         do { try p.run() } catch {
             alert("无法打开转换引擎。请保留工坊文件夹和运行环境。\n\(error.localizedDescription)")
             drainQueue();return
         }
         destination=folder;pendingLyrics=nil
-        stopped=false;total=urls.filter{$0.pathExtension.lowercased() != "lrc"}.count;success=0;errors=[];output=nil;latest="";summary=""
-        madePDF=false;madeAudio=false;scoreButton.isHidden=true
+        retryIndex=retry
+        if let i=retry {
+            tasks.jobs[i]=Job(source:sources[i])
+        } else {
+            batchFiles=urls;batchEdits=corrections
+            tasks.jobs=sources.map{Job(source:$0)}
+            output=nil;latest="";summary="";madePDF=false;madeAudio=false
+        }
+        canExportFull=args.contains("--preview")
+        stopped=false;total=sources.count;success=tasks.jobs.filter{$0.state == .done}.count;errors=[]
+        scoreButton.isHidden=true
         report.frame.size.width=314;details.frame.size.width=324
-        process=p;busy(true);playButton.isHidden=true;meter.doubleValue=0;report.stringValue="正在转换 1 / \(total)"
+        process=p;busy(true);playButton.isHidden=true;meter.doubleValue=0
+        report.stringValue="正在转换 \((retry ?? 0)+1) / \(total)"
         details.stringValue="导出到："+destination.lastPathComponent
         folderButton.toolTip=destination.path
-        heading.stringValue=urls[0].lastPathComponent;hint.stringValue="正在准备本地引擎…"
+        heading.stringValue=sources[retry ?? 0].lastPathComponent;hint.stringValue="正在准备本地引擎…"
+        if total>1 && !testing { tasks.show() }
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             let reader=stream.fileHandleForReading;var buffer=Data()
             while true {
@@ -392,37 +763,62 @@ class Workshop: NSObject, NSApplicationDelegate {
         }
     }
     private func update(_ msg:[String:Any]) {
-        if stopped{return}
         let n=msg["current"] as? Int ?? 1, percent=msg["percent"] as? Int ?? 0
+        guard tasks.jobs.indices.contains(n-1),!stopped || msg["folder"] != nil else{return}
         let text=msg["text"] as? String ?? ""
-        if msg["error"] as? Bool == true {errors.append(text);return}
+        tasks.jobs[n-1].progress=percent;tasks.jobs[n-1].message=text
+        tasks.jobs[n-1].state = .active
+        defer {tasks.refresh(n-1)}
+        if msg["error"] as? Bool == true {
+            tasks.jobs[n-1].state = .failed;errors.append(text);return
+        }
         heading.stringValue=msg["name"] as? String ?? "";hint.stringValue="\(text)   ·   \(percent)%"
-        report.stringValue="正在转换 \(n) / \(total)";meter.doubleValue=Double((n-1)*100+percent)/Double(total)
+        report.stringValue="正在转换 \(n) / \(total)"
+        meter.doubleValue=retryIndex==nil ? Double((n-1)*100+percent)/Double(total) : Double(percent)
         if let path=msg["folder"] as? String {
             madePDF=msg["tab"] as? Bool ?? false;madeAudio=msg["audio"] as? Bool ?? true
             output=URL(fileURLWithPath:path);success+=1;summary=text;latest=msg["song"] as? String ?? ""
+            tasks.jobs[n-1].state = .done;tasks.jobs[n-1].folder=output
         }
         #if VERIFY
         if percent==50{capture("working")}
         #endif
     }
     func finish(_ status:Int32) {
+        for i in tasks.jobs.indices where retryIndex == nil || retryIndex == i {
+            if tasks.jobs[i].state == .active || tasks.jobs[i].state == .waiting {
+                tasks.jobs[i].state = stopped ? .stopped : .failed
+                tasks.jobs[i].message=stopped ? "已停止，可单独重试" : "转换未完成，请检查本地环境。"
+            }
+        }
+        canExportFull=canExportFull && success>0
         busy(false);process=nil;playButton.isHidden = !madeAudio
         scoreButton.isHidden = !madePDF
         scoreButton.frame.origin.x=madeAudio ? 273 : 355
         report.frame.size.width=madePDF && madeAudio ? 234 : 314
         details.frame.size.width=madePDF && madeAudio ? 234 : 314
-        heading.stringValue="把 MP3 拖到这里";hint.stringValue="自动匹配同名 LRC，也可以将歌词和音频一起拖入"
+        heading.stringValue=canExportFull ? "片段已就绪" : "拖入音频或编配文件"
+        hint.stringValue=canExportFull ? "可打开成品检查片段，或用原录音导出整首" : "自动匹配同名 LRC，也可以将歌词和音频一起拖入"
         if stopped {waiting=[];report.stringValue="转换已停止";details.stringValue="已完成的文件会保留。"}
-        else if status==0 && success==total {
+        else if status==0 && (success==total || retryIndex != nil && errors.isEmpty) {
             report.stringValue=success==1 ? "完成 · "+latest : "已完成 \(success) 首"
-            details.stringValue=success==1 ? summary : "可查看最后一首或全部成品。"
+            details.stringValue=success==1 ? summary : "可在任务列表中查看每首成品。"
+            if success != total {report.stringValue="已完成 \(success) / \(total) 首"}
         } else {
             report.stringValue="完成 \(success) / \(total) 首";details.stringValue="部分文件未能转换，请检查音频。"
             alert(errors.isEmpty ? "引擎未能运行。请检查本机项目目录及运行环境。" : errors.prefix(5).joined(separator:"\n"))
         }
+        details.toolTip=success==1 ? summary : details.stringValue
         #if VERIFY
         if let url=output { precondition(url.deletingLastPathComponent().standardizedFileURL.path==destination.standardizedFileURL.path) }
+        if ProcessInfo.processInfo.environment["TEST_FULL"]=="1" && canExportFull {
+            capture("excerpt");exportFull();return
+        }
+        if ProcessInfo.processInfo.environment["TEST_RETRY"]=="1" && retryIndex==nil {
+            precondition(tasks.jobs.count==2 && tasks.jobs[0].state == .done && tasks.jobs[1].state == .failed)
+            scoreType.selectedSegment=0
+            retry(1);return
+        }
         capture("done");print("verified: \(success) / \(total)");NSApp.terminate(nil)
         #endif
         drainQueue()

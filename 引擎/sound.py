@@ -4,41 +4,23 @@ from collections import Counter
 
 import numpy as np
 import touch
-from scipy import signal as sig
-from scipy.ndimage import gaussian_filter1d, maximum_filter1d
+from fretboard import RELEASES, TUNING, USABLE
+from mastering import master as master
+from mastering import match, rise
 from wood import (
-    TUNING,
     N,
     S,
     brush,
-    cut,
     cutoff,
     db,
-    filt,
     gain,
     gate,
     hz,
     patches,
-    rels,
     rms,
-    room,
     take,
     treble,
-    usable,
 )
-
-
-def rise(n):
-    return np.sin(np.linspace(0, np.pi / 2, n)) ** 2
-
-
-def match(x, y):
-    a = x.mean(1)
-    b = y.mean(1)
-    w = np.hanning(len(a)) ** 0.51
-    c = sig.correlate(b, w * a, mode="valid", method="direct")
-    pw = sig.correlate(b * b, w, mode="valid", method="direct") * ((a * a * w).sum())
-    return int(np.argmax(c / np.sqrt(pw.clip(1.0e-15)) - 0.18 * np.linspace(0, 1, len(c))))
 
 
 class Session:
@@ -91,17 +73,22 @@ class Session:
             v[lo:hi] += w * np.hanning(hi - lo)[:, None]
 
     def release(self, a, nxt):
-        if a.midi not in rels or a.midi == TUNING[a.string]:
+        if a.midi not in RELEASES or a.midi == TUNING[a.string]:
             return
         chance = (
-            (0.59 if a.kind == "p" else 0.29) if a.role == "b" else (0.30 if nxt and nxt.art else 0.88)
+            (0.59 if a.kind == "p" else 0.29)
+            if a.role == "b"
+            else (0.30 if nxt and nxt.art else 0.88)
         )
         if self.r.random() > chance:
             return
-        i = self.r.choice(rels[a.midi])
+        i = self.r.choice(RELEASES[a.midi])
         w = cutoff(i)
         at = a.rel + self.U(-0.003, 0.004)
         g = self.U(-24.0, -17.0) if a.role == "b" else self.U(-23.0, -16.2)
+        if self.p.instrumental and nxt and nxt.t - a.t < 0.25:
+            # A release lasts 231 ms and can mask the next fast solo attack.
+            g -= 4.5 * min(1.0, (0.25 - (nxt.t - a.t)) / 0.15)
         if nxt and nxt.art:
             g -= 3.0
         if i in (25, 34):
@@ -188,7 +175,7 @@ class Session:
         ref, off = brush(key, mode)
         u = self.U
         at = q["at"] - u(0.002, 0.011)
-        length = min(usable.get(key, 1.8), q["end"] - at + u(0.022, 0.075))
+        length = min(USABLE.get(key, 1.8), q["end"] - at + u(0.022, 0.075))
         v = ref[: N(length) + off].copy()
         n = len(v)
         gate(v, N(0.016), min(N(u(0.075, 0.139)), int(n * 0.42)))
@@ -231,81 +218,3 @@ class Session:
             "releases": self.lifts,
             "shifts": sum(meta["what"] == "change" for _, _, meta in touch.post),
         }
-
-
-def apply_curve(y, points, levels):
-    for i in range(0, len(y), S * 8):
-        chunk = y[i : i + S * 8]
-        chunk *= np.interp(np.arange(i, i + len(chunk)), points, levels)[:, None]
-
-
-def master(bus, chart, backing=False):
-    n = len(bus["b"])
-    size = (n + 239) // 240 * 240
-    y = np.zeros((size, 2), "f")
-    y[:n] = cut(bus["b"], 115, -2.1, 1.03)
-    if not backing:
-        lead = cut(bus["v"], 107, -1.26, 1.31)
-        lead = cut(lead, 3720, -1.18, 1.16)
-
-        # Gently ride the lead when a brush covers the same attack. Compare
-        # stereo-linked power over phrases, not single samples or quiet tails.
-        def power(x):
-            frames = len(x) // 480
-            env = np.mean(x[: frames * 480].reshape(frames, 480, 2) ** 2, axis=(1, 2))
-            return gaussian_filter1d(env, 19.0)
-
-        front, rhythm = power(lead), power(y[:n])
-        cover = 10 * np.log10((rhythm + 1e-8) / (front + 1e-8))
-        lift = np.clip(0.23 * (cover + 3), 0, 1.55) * (front / (front + 1.0e-5))
-        apply_curve(lead, np.arange(len(front)) * 480 + 240, gain(0.18 + gaussian_filter1d(lift, 13)))
-        y[:n] += lead
-        del lead
-    # Only short measured acoustic reflections. No chorus, electric effects,
-    # pitch vocoder or original tracks are present on the output bus.
-    mono = y.mean(1)
-    h = room()
-    dry = rms(y)
-    if not np.isfinite(dry) or dry < 1.0e-7:
-        raise ValueError("未能提取足够的和声，请换用音乐信号更清楚的音频。")
-    for j in (0, 1):
-        wet = sig.oaconvolve(mono, h[:, j], mode="full")[:size]
-        y[:, j] += wet * float(dry / max(1.0e-9, rms(wet)) * gain(-19.8 if backing else -19.25))
-    del mono, wet
-    y = filt(y, 44, n=2).astype("f")
-    for band, g, q in [
-        (195, -0.84, 1.36),
-        (1080, -0.86, 1.25),
-        (2750, -0.37, 0.91),
-        (6790, -1.0, 0.86),
-        (14600, -6.85, 0.78),
-    ]:
-        y = cut(y, band, g, q)
-    y = sig.sosfilt(sig.butter(2, 15900, fs=S, output="sos"), y, axis=0).astype("f")
-    level = np.sqrt(np.mean(y.reshape(-1, 240, 2) ** 2, axis=(1, 2)))
-    comp = gaussian_filter1d(np.maximum(db(gaussian_filter1d(level, 13.0)) + 26.7, 0) * 0.235, 14.5)
-    apply_curve(y, np.arange(len(comp)) * 240 + 120, gain(-comp))
-    grid = chart["beats"]
-    time = np.array([N(b["t"]) for b in grid])
-    power = np.array([b["level"] for b in grid])
-    # Preserve rests and fades but don't force the strums to follow every kick.
-    vel = gaussian_filter1d(np.clip((power + 6.0) * 0.61, -54.0, 0.0), 0.72, mode="nearest")
-    apply_curve(y, time, gain(vel))
-    y[: N(0.006)] *= rise(N(0.006))[:, None]
-    y[n - N(0.119) : n] *= rise(N(0.119))[::-1, None]
-    y[n:] = 0.0
-    frames = np.mean(y.reshape(-1, 240, 2) ** 2, axis=(1, 2))
-    active = frames > np.max(frames) * 1e-4
-    if not active.any():
-        raise ValueError("没有检测到可转换的演奏片段。")
-    y *= gain(-18.7 if backing else -18.9) / max(1.0e-5, np.sqrt(frames[active].mean()))
-    peak = abs(y).reshape(-1, 48, 2).max((1, 2))
-    env = np.minimum(1.0, gain(-1.72) / (maximum_filter1d(peak, 13) + 1e-9))
-    # Stereo-linked soft release, with a brief look-ahead for dense brushes.
-    for i in range(1, len(env)):
-        env[i] = min(env[i], env[i - 1] + 0.048 * (1.0 - env[i - 1]))
-    apply_curve(y, np.arange(len(env)) * 48 + 24, gaussian_filter1d(env, 1.91))
-    y *= min(1.0, gain(-1.55) / np.max(abs(y)))
-    if not np.isfinite(y).all():
-        raise ArithmeticError("导出前的电平检查失败。")
-    return np.ascontiguousarray(y[:n], dtype="<f4")

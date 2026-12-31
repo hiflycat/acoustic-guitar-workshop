@@ -5,10 +5,11 @@ No prior mixes, synthesizer, spectral resynthesis, formant shifters or loops.
 import json
 import warnings
 from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 from audio_in import LIB
-from fretboard import TUNING as TUNING, STRUM_SETS as sets, USABLE as usable
+from fretboard import TOP_NOTE
 from scipy import signal as sig
 from scipy.io import wavfile
 
@@ -32,7 +33,7 @@ def filt(y, cut, kind="highpass", n=2):
 
 
 def N(t):
-    return int(round(t * S))
+    return round(t * S)
 
 
 warnings.filterwarnings("ignore", message="Chunk .*")
@@ -60,21 +61,22 @@ def read(p):
     return z
 
 
-from pathlib import Path
-
-info = {v["name"][6:]: v for v in json.load(open(LIB / "notes.json"))}
-chords = {v["name"]: v for v in json.load(open(LIB / "strums.json"))}
+info = {v["name"][6:]: v for v in json.loads((LIB / "notes.json").read_text(encoding="utf-8"))}
+chords = {v["name"]: v for v in json.loads((LIB / "strums.json").read_text(encoding="utf-8"))}
 
 
-def cut(x, fc, d, q=0.7):
-    # A simple broad mic correction on individual takes, before they enter a mix.
-    if abs(d) < 0.01:
-        return x
+def eq_coefficients(fc, d, q):
     a = 10.0 ** (d / 40.0)
     w = 2 * np.pi * fc / S
     b = np.sin(w) / (2 * q)
     m = -2 * np.cos(w)
-    return sig.lfilter([1 + a * b, m, 1 - a * b], [1 + b / a, m, 1 - b / a], x, axis=0).astype("f")
+    return [1 + a * b, m, 1 - a * b], [1 + b / a, m, 1 - b / a]
+
+
+def cut(x, fc, d, q=0.7):
+    if abs(d) < 0.01:
+        return x
+    return sig.lfilter(*eq_coefficients(fc, d, q), x, axis=0).astype("f")
 
 
 def treble(x, fc, d):
@@ -86,7 +88,7 @@ def treble(x, fc, d):
 
 
 def retune(z, c):
-    # Fixed sampler pitch for the entire take; no modulated or portamento paths.
+    # Static tuning of the recorded fret, before any left-hand gesture.
     if abs(c) < 0.01:
         return z
     r = 2 ** (c / 1200)
@@ -116,45 +118,6 @@ def perspective(y, wide=0.82):
     dep = (m @ d) / (m @ m + 1e-10)
     d = (d - 0.86 * dep * m) * wide
     return np.column_stack((m + d, m - d)).astype("f")
-
-
-# Not all frets exist in the sampled instrument. Tune the nearest recorded
-# neighbour as a unit by at most one scale semitone, preserving intonation.
-patchmap = {
-    40: ["01"],
-    44: ["04", "03"],
-    45: ["04"],
-    47: ["06", "05"],
-    49: ["06", "07"],
-    51: ["08"],
-    52: ["09", "08"],
-    54: ["09", "10"],
-    55: ["10"],
-    56: ["11"],
-    57: ["12", "11"],
-    58: ["12"],
-    59: ["13", "14", "12"],
-    60: ["14"],
-    61: ["14", "15"],
-    62: ["15"],
-    63: ["15", "B_01", "II_04", "16"],
-    64: ["II_04", "B_01", "16"],
-    65: ["17"],
-    66: ["B_02", "II_05", "17", "B_03"],
-    67: ["18", "B_03"],
-    68: ["18", "B_03", "19", "B_04"],
-    69: ["19", "B_04"],
-    70: ["19", "20"],
-    71: ["20", "21"],
-    73: ["21", "22"],
-}
-exclude = set(
-    "L3A_01 L3A_03 L3A_04 L3A_07 L3A_10 L3A_15 L3A_16 L3A_19 L1A_15 L1A_21 L1B_21 L3A_22".split()
-)
-patches = {
-    m: [k for p in pats for k in info if k[4:] == p and abs(info[k]["n"] - m) <= 1 and k not in exclude]
-    for m, pats in patchmap.items()
-}
 
 
 def prep(y):
@@ -291,6 +254,11 @@ options = {
     69: "2A19 2B19 1A19 1AB_04 1BB_04",
     71: "2A21 2B21 3A21",
     73: "2A21 2B21 1B22",
+    # Use the rounder finger takes above the twelfth fret, not the bright
+    # hard-pick layer. Keep the original string attack and natural tail.
+    76: "2A23 2B23 1B23",
+    77: "2A23 2B23 2A24 2B24",
+    78: "2A24 2B24 1B24",
 }
 weights = {
     "L2A_09": 0.42,
@@ -359,29 +327,6 @@ def brush(k, mode):
     return z, pre
 
 
-rels = {
-    40: [1],
-    44: [5, 6],
-    45: [7],
-    47: [9],
-    49: [10],
-    51: [13],
-    52: [13],
-    54: [15, 16],
-    56: [18],
-    57: [19],
-    59: [21],
-    61: [22, 23],
-    63: [24],
-    64: [25],
-    66: [27],
-    68: [29],
-    69: [30],
-    71: [32],
-    73: [34],
-}
-
-
 @lru_cache(None)
 def room():
     # Pair of real measured microphone responses from a lightly treated room.
@@ -397,9 +342,13 @@ def room():
     return (h / np.linalg.norm(h, axis=0, keepdims=True)).astype("f")
 
 
-# The original curated takes are a subset of the library. Complete every
-# chromatic fret needed for other keys. Reject duplicate/badly labelled takes.
-for m in range(40, 76):
+# Fill the chromatic gaps with the nearest recorded fret, at most one semitone away.
+exclude = {
+    "L3A_01", "L3A_03", "L3A_04", "L3A_07", "L3A_10", "L3A_15",
+    "L3A_16", "L3A_19", "L1A_15", "L1A_21", "L1B_21", "L3A_22",
+}
+patches = {}
+for m in range(40, TOP_NOTE + 1):
     if m in options:
         pool = ["L" + s[:2] + "_" + s[2:] for s in options[m].split()]
     else:

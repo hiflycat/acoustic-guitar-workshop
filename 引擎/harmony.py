@@ -9,7 +9,8 @@ from scipy.fft import rfft
 from scipy.ndimage import gaussian_filter1d, uniform_filter1d
 
 NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-CHORDS = NAMES + [n + "m" for n in NAMES]
+# Analysis follows the 24 triads. Seventh voicings are available for explicit edits.
+CHORDS = [n + quality for quality in ("", "m", "7", "m7") for n in NAMES]
 TRIADS = np.array([[(k) % 12, (k + (4 if k < 12 else 3)) % 12, (k + 7) % 12] for k in range(24)])
 SCALE = np.array([0, 2, 4, 5, 7, 9, 11])
 HOP = 55
@@ -151,6 +152,28 @@ def chromagram(t, chord, bass):
     return np.array(a), np.array(b), float(offset)
 
 
+def pitched_beats(wave, times):
+    """Require sustained spectral structure independently of a strong pulse."""
+    hop, width = 512, 1536
+    frames = np.lib.stride_tricks.sliding_window_view(np.pad(wave, width // 2), width)[::hop]
+    window = np.hanning(width).astype("f")
+    tonal = np.zeros(len(frames), bool)
+    for start in range(0, len(frames), 1024):
+        power = abs(rfft(frames[start : start + 1024] * window)[:, 8:201]) ** 2
+        peak = power.max(1) / (power.sum(1) + 1e-15)
+        flat = np.exp(np.log(power + 1e-15).mean(1)) / (power.mean(1) + 1e-15)
+        tonal[start : start + len(power)] = (peak > 0.063) | (flat < 0.34)
+    sustained = tonal[1:] & tonal[:-1]
+    edges = np.searchsorted((np.arange(len(sustained)) + 0.5) * hop / SR, times)
+    return np.diff(np.r_[0, np.cumsum(sustained)][edges]) > 0
+
+
+def unpitched_frames(beats, times):
+    start = np.array([b["t"] for b in beats])
+    blocked = np.array([b.get("unpitched", False) for b in beats], bool)
+    return blocked[np.maximum(0, np.searchsorted(start, times, side="right") - 1)]
+
+
 def triad_path(times, duration, mix, stems):
     t = np.r_[times, duration]
     music = (stems["guitar"] + stems["piano"] + stems["other"]) if stems else mix
@@ -160,6 +183,11 @@ def triad_path(times, duration, mix, stems):
     if np.std(bass) < 0.02 * np.std(mix):
         bass = mix
     a, b, offset = chromagram(t, music, bass)
+    pitched = pitched_beats(music, t)
+    if stems and np.any(~pitched):
+        pitched |= pitched_beats(bass, t)
+    a[~pitched] = 0
+    b[~pitched] = 0
 
     def reliability(data):
         amp = data.sum(1)
@@ -174,12 +202,19 @@ def triad_path(times, duration, mix, stems):
     key = int(np.argmax([pitch_dist @ np.roll(family, k) for k in range(12)]))
     diatonic = np.isin(TRIADS, (SCALE + key) % 12).sum(1)
     root, third, fifth = TRIADS.T
+    # Only relax the key prior for quiet passages with a complete local triad.
+    triads = h[:, TRIADS]
+    clear = np.clip((triads.min(2) - 0.12) / 0.06, 0, 1)
+    local = (clear * np.clip((triads.sum(2) - 0.68) / 0.20, 0, 1)).max(1)
+    local *= np.clip((ca - 0.08) / 0.14, 0, 1) * (ca < 0.8) * (cb < 0.8)
+    ca = np.maximum(ca, 0.80 * local)
     # Separate bass evidence from upper partials so an inversion is possible.
     base = (1.26 * h[:, root] + 1.26 * h[:, third] + 0.96 * h[:, fifth]) * ca[:, None]
     base += ((1.10 if stems else 0.67) * lo[:, root] + 0.18 * lo[:, fifth] + 0.12 * lo[:, third]) * cb[
         :, None
     ]
-    base += 0.115 * (diatonic - 3)[None, :] + 0.022 * (root == key)
+    prior = 0.115 * (diatonic - 3) + 0.022 * (root == key)
+    base += (1 - 0.8 * local[:, None]) * prior
     # Infer the change phase independently of the file's first sample.
     change = 0.47 * np.abs(np.diff(h, axis=0)).sum(1) + 0.53 * np.abs(
         np.diff(lo * cb[:, None], axis=0)
@@ -260,7 +295,7 @@ def triad_path(times, duration, mix, stems):
 
     beats = []
     for i, v in enumerate(path):
-        name = CHORDS[v] if db[i] > -47 and i >= pickup else "-"
+        name = CHORDS[v] if pitched[i] and db[i] > -47 and i >= pickup else "-"
         span = t[i + 1] - t[i]
         beats.append(
             {
@@ -272,6 +307,8 @@ def triad_path(times, duration, mix, stems):
                 "level": round(float(db[i]), 2),
             }
         )
+        if not pitched[i]:
+            beats[-1]["unpitched"] = True
         if stems and name != "-" and cb[i] > 0.68:
             pc = int(lo[i].argmax())
             if pc in TRIADS[v, 1:] and lo[i, pc] > 0.52 and lo[i, pc] > lo[i, root[v]] * 2:

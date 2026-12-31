@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -10,11 +11,6 @@ from scipy import signal
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "work"
-# Existing installations keep outputs/<app> and work/ beside one another.
-if ROOT.parent.name == "outputs" and not WORK.exists():
-    legacy = ROOT.parent.parent / "work"
-    if (legacy / "venv/bin/python").is_file():
-        WORK = legacy
 LIB = WORK / "studio/library"
 SR = 11025
 os.environ.update(
@@ -32,7 +28,7 @@ def binary(name):
     raise RuntimeError(f"没有找到 {name}，请检查本机 FFmpeg。")
 
 
-def decode(file):
+def decode(file, *, start=0.0, preview=None):
     if not file.is_file():
         raise ValueError("找不到本地音频，请先将文件保存到这台 Mac。")
     if file.suffix.lower() not in (
@@ -55,12 +51,13 @@ def decode(file):
         "-nostdin",
         "-protocol_whitelist",
         "file,pipe",
+        *(["-ss", str(start)] if start else []),
         "-i",
         str(file.resolve()),
         "-map",
         "0:a:0",
         "-t",
-        "901",
+        str(preview or 901),
         "-ac",
         "2",
         "-ar",
@@ -69,7 +66,9 @@ def decode(file):
         "f32le",
         "pipe:1",
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if preview and not res.returncode and len(res.stdout) < 3 * 44100 * 8:
+        raise ValueError("选定位置剩余音频不足 3 秒，请提前试听起点。")
     if res.returncode or not res.stdout:
         raise ValueError("无法解码音频。请检查文件是否损坏、加密或没有音轨。")
     data = np.frombuffer(res.stdout, dtype="<f4").reshape(-1, 2)
@@ -88,7 +87,14 @@ def mono(x):
     return signal.resample_poly(y, 1, 4).astype("f")
 
 
-def separate(x, progress):
+@lru_cache(maxsize=1)
+def _separator(model_file):
+    from demucs.hf import load_safetensors_model
+
+    return load_safetensors_model(model_file).eval()
+
+
+def separate(x, progress, *, reuse=False):
     """Run only the cached, local six-source network. No downloader fallback."""
     model_file = LIB / "5c90dfd2.safetensors"
     if not model_file.is_file():
@@ -96,12 +102,18 @@ def separate(x, progress):
     try:
         import torch
         from demucs.apply import apply_model
-        from demucs.hf import load_safetensors_model
+
+        torch.set_num_threads(min(6, os.cpu_count() or 2))
+        net = _separator(model_file)
     except ImportError as exc:
         raise RuntimeError("请安装 requirements-stems.txt 中的分轨依赖，或选择快速试编。") from exc
-    torch.set_num_threads(min(6, os.cpu_count() or 2))
-    net = load_safetensors_model(model_file).eval()
-    devices = ["mps", "cpu"] if torch.backends.mps.is_available() else ["cpu"]
+    if not reuse:
+        _separator.cache_clear()
+    # An MPS run can split the same held syllable differently on each pass.
+    use_mps = os.environ.get("GUITAR_USE_MPS", "0")
+    accelerated = use_mps == "1" and torch.backends.mps.is_available()
+    devices = ["mps", "cpu"] if accelerated else ["cpu"]
+    progress(8, "分离人声与乐器" if accelerated else "分离人声与乐器  ·  CPU 稳定模式")
     # All windows share a gain reference. Keep overlaps for context but emit once.
     mu, sd = float(x.mean()), float(x.mean(1).std())
     if sd < 0.08 * x.std():
@@ -124,6 +136,7 @@ def separate(x, progress):
                     break
                 except (RuntimeError, NotImplementedError, ArithmeticError):
                     if len(devices) == 1:
+                        _separator.cache_clear()
                         raise
                     devices.pop(0)
                     net.cpu()

@@ -1,5 +1,6 @@
 """Concert-pitch key selection. Original and transposed charts use the same schema."""
 
+from fretboard import TOP_NOTE
 from harmony import NAMES
 
 FLATS = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
@@ -17,19 +18,28 @@ def parse_key(value):
     raise ValueError("请指定原调或 12 个调之一，例如 G、E、D、F#、Bb。")
 
 
+def parts(name):
+    root = name.rstrip("m7")
+    return root, name[len(root) :]
+
+
 def spell(name, key=None):
     """Use one consistent spelling for chord names on the page."""
     if name == "-":
         return name
-    major = name.rstrip("m")
+    major, suffix = parts(name)
     flats = (key or major) in ("F", "A#", "D#", "G#", "C#")
-    return (FLATS[NAMES.index(major)] if flats else major) + ("m" if name.endswith("m") else "")
+    return (FLATS[NAMES.index(major)] if flats else major) + suffix
+
+
+def interval(source, key):
+    return (NAMES.index(key) - NAMES.index(source) + 6) % 12 - 6
 
 
 def place_line(notes, delta):
     # Optimise octave shifts for the whole phrase. Only change octaves if the
     # requested transposition really falls outside the available sample bank.
-    if not notes or all(40 <= n["midi"] + delta <= 75 for n in notes):
+    if not notes or all(40 <= n["midi"] + delta <= TOP_NOTE for n in notes):
         for item in notes:
             item["midi"] += delta
         return
@@ -37,7 +47,7 @@ def place_line(notes, delta):
     costs = {}
     for i, note in enumerate(notes):
         pitch = note["midi"] + delta
-        allowed = [o for o in (-24, -12, 0, 12, 24) if 40 <= pitch + o <= 75]
+        allowed = [o for o in (-24, -12, 0, 12, 24) if 40 <= pitch + o <= TOP_NOTE]
         previous = notes[i - 1]
         gap = note["t"] - previous["end"]
         jump = note["midi"] - previous["midi"]
@@ -67,16 +77,28 @@ def transpose(chart, target):
     current = chart["major_scale"]
     source = chart.setdefault("source_scale", current)
     key = current if target == "auto" else target
-    delta = (NAMES.index(key) - NAMES.index(current) + 6) % 12 - 6
+    # Both keys are relative to the same recording. Two successive tritones
+    # must cancel, and a phrase folded into range must be able to unfold.
+    prior = interval(source, current)
+    shift = interval(source, key)
+    delta = shift - prior
     if delta:
         for beat in chart["beats"]:
             name = beat["chord"]
             if name != "-":
-                root = NAMES.index(name.rstrip("m"))
-                beat["chord"] = NAMES[(root + delta) % 12] + ("m" if name.endswith("m") else "")
+                pitch, suffix = parts(name)
+                root = NAMES.index(pitch)
+                beat["chord"] = NAMES[(root + delta) % 12] + suffix
             if "bass" in beat:
                 beat["bass"] = NAMES[(NAMES.index(beat["bass"]) + delta) % 12]
-        place_line(chart["melody"], delta)
+        notes = chart["melody"]
+        for note in notes:
+            note["midi"] -= prior + note.pop("octave_shift", 0)
+        requested = [note["midi"] + shift for note in notes]
+        place_line(notes, shift)
+        for note, pitch in zip(notes, requested, strict=True):
+            if note["midi"] != pitch:
+                note["octave_shift"] = note["midi"] - pitch
     chart["major_scale"] = key
-    chart["transpose_semitones"] = (NAMES.index(key) - NAMES.index(source) + 6) % 12 - 6
+    chart["transpose_semitones"] = shift
     return spell(key)

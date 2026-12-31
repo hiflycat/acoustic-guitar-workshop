@@ -9,7 +9,7 @@ from collections import Counter
 from dataclasses import dataclass
 from itertools import pairwise
 
-from fretboard import TUNING
+from fretboard import STROKES, TUNING
 
 Q = 16  # one quarter note; a tick is a 64th, used only when needed
 BASE = (64, 32, 16, 8, 4, 2, 1)
@@ -84,7 +84,7 @@ def performance(player):
     for pos, (_, end, mode, frets) in zip(player.brush_slots, player.brushes, strict=True):
         if pos in lower:
             raise ArithmeticError("拨弦和扫弦发生在同一拍点。")
-        lower[pos] = Hit(pos / 4, beat(end), dict(frets), "Ddu"[mode])
+        lower[pos] = Hit(pos / 4, beat(end), dict(frets), STROKES[mode])
     return upper, [lower[k] for k in sorted(lower)]
 
 
@@ -113,11 +113,25 @@ def infer_meter(chart):
         score[p] += (0.61 if b["group"] else 0) + 0.22 * b.get("groove", [[0.5]])[0][0]
         chord = b["chord"]
         if chord != "-" and chord != last:
-            score[p] += 1.0 + 0.72 * (chord.rstrip("m") == root) + 0.45 * (last == "-")
+            score[p] += 1.0 + 0.72 * (chord.rstrip("m7") == root) + 0.45 * (last == "-")
             if not entered:
                 score[p] += min(4.0, len(beats) * 0.06)
                 entered = True
         last = chord
+    # When the two halves of a bar are almost equally likely, the first
+    # sustained vocal entrance on the tonic can settle the phase. Do not
+    # move the grid to follow an offbeat syllable, count-in, or a stray leak.
+    first_vocal = next((a for a in chart.get("melody", []) if a["source"] == "voice"), None)
+    if first_vocal and n == 4:
+        j = min(range(len(beats)), key=lambda j: abs(beats[j]["t"] - first_vocal["t"]))
+        if (
+            j > 3
+            and abs(beats[j]["t"] - first_vocal["t"]) < 0.12
+            and beats[j]["group"]
+            and beats[j]["chord"].rstrip("m7") == root
+            and beats[j - 1]["chord"] != beats[j]["chord"]
+        ):
+            score[j % n] += min(7.0, len(beats) * 0.027)
     p = max(range(min(n, len(beats))), key=lambda i: score[i] / max(1, lengths[i]))
     p = custom.get("pickup", p)
     if type(p) is not int or not 0 <= p < n:

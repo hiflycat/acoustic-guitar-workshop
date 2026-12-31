@@ -4,23 +4,22 @@ All coordinates are points from the top left. Each system shares a spring grid
 across the TAB, chord changes and melody. Breaks are legal only at bar lines.
 """
 
-from dataclasses import dataclass
 from bisect import bisect_right
-import lyrics
+from dataclasses import dataclass
 from itertools import groupby, pairwise
 from math import sqrt
 from pathlib import Path
 
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.colors import HexColor
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.pdfgen import canvas
-
+import lyrics
 from arranger import shape
 from harmony import NAMES
 from keys import spell
-from notation import Q, performance, measures
+from notation import Q, measures, performance
+from reportlab.lib.colors import HexColor
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
 
 W, H = A4
 L, R = 30.0, W - 30.0
@@ -35,7 +34,7 @@ WHITE = "#FFFFFF"
 MODES = {"song": "弹唱谱", "lead": "旋律六线谱", "duo": "双吉他谱"}
 
 
-def fonts():
+def fonts(*, needs_lyrics=True):
     base = Path("/System/Library/Fonts")
     specs = [
         ("CN", "STHeiti Light.ttc", 1),
@@ -47,6 +46,8 @@ def fonts():
         ("Roman", "Supplemental/Times New Roman Bold.ttf", 0),
     ]
     for name, filename, index in specs:
+        if name == "Lyric" and not needs_lyrics:
+            continue
         if name in pdfmetrics.getRegisteredFontNames():
             continue
         path = base / filename
@@ -217,7 +218,7 @@ def systems(bars, mode, tonic, text_widths):
 
 class Sheet:
     def __init__(self, path, player, title, mode="song"):
-        fonts()
+        fonts(needs_lyrics=bool(player.chart.get("lyrics")))
         self.mode = mode
         self.chart = chart = player.chart
         self.key = chart["major_scale"]
@@ -225,6 +226,8 @@ class Sheet:
         self.keyname = spell(self.key)
         self.title = title
         self.tracks = performance(player)
+        labels = {"rest": "休止", "pick": "分解", "mix": "拨扫", "roll": "双音", "brush": "扫弦"}
+        self.textures = {t["beat"] * Q: labels[t["pattern"]] for t in player.textures}
         self.dashes = set()
         if mode == "lead" and not self.tracks[0]:
             raise ValueError("没有识别到可单独出谱的旋律，请选择弹唱谱或双吉他谱。")
@@ -429,7 +432,7 @@ class Sheet:
             self.line(L, 38, R, 38, NOTE, 0.55)
         self.line(L, 799, R, 799, "#AAB1AF", 0.5)
         foot = {
-            "song": "× 按和弦拨弦    ↑ 下扫    ↓ 回扫    下行简谱：0 休止，横线延长一拍",
+            "song": "× 拨弦    ↑ 下扫    ↓ 回扫    简谱：H 击弦    P 勾弦    S 滑音    0 休止    — 延长一拍",
             "lead": "H 击弦    P 勾弦    S 滑音    同音弧线连奏    双斜线符干为二分音符",
             "duo": "上行旋律，下行伴奏    H 击弦    P 勾弦    S 滑音    ↑ 下扫    ↓ 回扫",
         }[mode]
@@ -587,7 +590,10 @@ class Sheet:
                 self.arrow(xx, wire - 1.4, last + 2.2)
             else:
                 self.arrow(xx, last + 1.4, wire - 2.2)
-        if not (brush and self.mode == "song"):
+        if self.mode == "song" and m.tied:
+            # A tied brush is a hold, not six new fret numbers or another attack.
+            self.line(x - 2.65, top + 2.5 * GAP, x + 2.65, top + 2.5 * GAP, w=1.2)
+        elif not (brush and self.mode == "song"):
             for string, fret in h.frets.items():
                 cy = top + (string - 1) * GAP
                 if self.mode == "song" and not m.tied:
@@ -643,7 +649,7 @@ class Sheet:
                 continue
             if not m.tied:
                 self.numbers[part] += 1
-            art = m.hit.art if not m.tied and part == 0 and not song else ""
+            art = m.hit.art if not m.tied and part == 0 else ""
             if not art and not m.tied:
                 continue
             if song and not part and m.tick in self.dashes:
@@ -653,6 +659,8 @@ class Sheet:
                 continue
             if song and not part:
                 self.arc(u + 1.2, x - 1.2, top - 10, 4.6)
+                if art:
+                    self.text((u + x) / 2, top - 14.7, art, "Bold", 6.8, ACCENT, "center")
                 continue
             arc_y = top - 6.25
             self.arc(u + 1.1, x - 1.1, arc_y, 4.9)
@@ -668,7 +676,7 @@ class Sheet:
         if (
             items
             and next_line
-            and (next_line.tied or (not part and not song and next_line.hit and next_line.hit.art))
+            and (next_line.tied or (not part and next_line.hit and next_line.hit.art))
         ):
             y = top - (10 if song and not part else 6.25)
             self.arc(items[-1][1] + 1, right - 1.55, y, 4)
@@ -771,6 +779,24 @@ class Sheet:
             self.text(L, top - 10, stamp(self.chart["beats"][bar.start // Q]["t"]), "Sans", 7.3, NOTE)
         self.label_chords(row, top)
         if self.mode == "song":
+            if self.textures:
+                start, end = row[0].bar.start, row[-1].bar.end
+                last = max(k for k in self.textures if k <= start)
+                changes = [v for k, v in self.textures.items() if last <= k < end]
+                labels = [label for label, _ in groupby(changes)]
+                if len(labels) <= 3:
+                    for j, label in enumerate(labels):
+                        self.text(
+                            LEFT - 12,
+                            top + 22 + (j - (len(labels) - 1) / 2) * 11,
+                            label,
+                            "Strong",
+                            7.6,
+                            ACCENT,
+                            "center",
+                        )
+                else:
+                    self.text(LEFT - 12, top + 22, "交替", "Strong", 7.6, ACCENT, "center")
             self.tab_part(row, top, 1, first)
             self.numbered(row, top + 75)
         else:

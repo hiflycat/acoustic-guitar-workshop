@@ -21,7 +21,9 @@ plutil -lint packaging/Info.plist
 cp -X packaging/Info.plist "$contents/Info.plist"
 "$py" -B packaging/icon.py "$tmp/Workshop.iconset"
 iconutil -c icns "$tmp/Workshop.iconset" -o "$contents/Resources/Workshop.icns"
-swiftc -swift-version 5 -O -module-cache-path "$PWD/work/modules" \
+# Swift modules record absolute paths. Use a fresh cache even after moving the project.
+minimum=$(plutil -extract LSMinimumSystemVersion raw packaging/Info.plist)
+swiftc -swift-version 5 -O -target "$(uname -m)-apple-macosx${minimum}" -module-cache-path "$tmp/modules" \
   引擎/Workshop.swift -o "$contents/MacOS/GuitarWorkshop"
 codesign --sign - "$tmp/$app"
 codesign --verify --strict "$tmp/$app"

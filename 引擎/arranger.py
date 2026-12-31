@@ -6,9 +6,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 import numpy as np
-from fretboard import STRUM_SETS, TUNING, USABLE
-
+from fretboard import STROKES, STRUM_SETS, TUNING, USABLE
 from harmony import NAMES
+from keys import parts
 
 
 @dataclass
@@ -39,16 +39,27 @@ def shape(ch):
         "Dm": "xx0231",
         "G": "320003",
         "C": "x32010",
+        "E7": "020100",
+        "Em7": "020000",
+        "A7": "x02020",
+        "Am7": "x02010",
+        "D7": "xx0212",
+        "Dm7": "xx0211",
+        "G7": "320001",
+        "C7": "x32310",
+        "B7": "x21202",
     }
     if ch in opens:
         return {6 - i: int(x) for i, x in enumerate(opens[ch]) if x != "x"}
-    minor = ch.endswith("m")
-    root = NAMES.index(ch.rstrip("m"))
+    pitch, quality = parts(ch)
+    minor = "m" in quality
+    seventh = "7" in quality
+    root = NAMES.index(pitch)
     six, five = (root - 4) % 12, (root - 9) % 12
     if six < five:
-        tabs = [six + i for i in [0, 2, 2, 0 if minor else 1, 0, 0]]
+        tabs = [six + i for i in [0, 2, 0 if seventh else 2, 0 if minor else 1, 0, 0]]
     else:
-        tabs = [five + i for i in [0, 2, 2, 1 if minor else 2, 0]]
+        tabs = [five + i for i in [0, 2, 0 if seventh else 2, 1 if minor else 2, 0]]
     return dict(zip(range(len(tabs), 0, -1), tabs, strict=True))
 
 
@@ -67,12 +78,54 @@ def _silent(*args, **kwargs):
     pass
 
 
+def fit_fast_solo(notes):
+    """Keep the planned articulations and pitches while reducing rapid shifts."""
+    route, costs = [], {None: 0.0}
+    for i, note in enumerate(notes):
+        fast = i and note.t - notes[i - 1].t < 0.25
+        row = {}
+        for string in range(1, 7):
+            fret = note.midi - TUNING[string]
+            if not 0 <= fret <= 16:
+                continue
+            options = []
+            for previous, cost in costs.items():
+                if note.art and previous != string:
+                    continue
+                if note.art == "S" and min(notes[i - 1].midi, note.midi) <= TUNING[string]:
+                    continue
+                travel = 0
+                if fast:
+                    last = notes[i - 1].midi - TUNING[previous]
+                    delta = abs(fret - last) if fret and last else 1
+                    travel = 0.10 * delta + 1.5 * max(0, delta - 4) + 0.14 * abs(string - previous)
+                options.append((cost + travel + 0.5 * (string != note.string), previous))
+            if options:
+                row[string] = min(options)
+        costs = {s: v for s, (v, _) in row.items()}
+        route.append({s: prev for s, (_, prev) in row.items()})
+    string = min(costs, key=costs.get)
+    for note, row in zip(reversed(notes), reversed(route), strict=True):
+        note.string = string
+        string = row[string]
+
+    # A later attack can return to a still ringing string after a string skip.
+    ringing = {}
+    for note in notes:
+        old = ringing.get(note.string)
+        if old and not note.art and old.stop > note.t - 0.008:
+            old.stop = note.t - 0.008
+            old.rel = min(old.rel, old.stop - min(0.045, (old.stop - old.t) * 0.4))
+        ringing[note.string] = note
+
+
 class Player:
     def __init__(self, chart, style="auto", seed=7712, hands=1.0, *, score_only=False):
         self.chart, self.style = chart, style
         self.r = random.Random(seed)
         self.U = self.r.uniform
         self.end = chart["duration"]
+        self.instrumental = all(n["source"] == "instrument" for n in chart["melody"])
         self.events = []
         self.lead = []
         self.strokes = []
@@ -81,6 +134,7 @@ class Player:
         # and the printed TAB use the exact same performance decisions.
         self.brushes = []
         self.brush_slots = []
+        self.textures = []
         self.hands = hands
         self.last = {}
         self.played = defaultdict(list)
@@ -126,7 +180,7 @@ class Player:
             self.strokes.append({"key": key, "at": t, "end": stop, "mode": mode, "weight": force})
             if mode == 0:
                 gain = {"E": 0.52, "A": 0.42, "B": 0.32, "C#m": 0.29, "G#m": 0.45}[chord]
-                self.pick(t + 0.003, stop, max(frets), frets, force * gain, "v")
+                self.pick(t + 0.003, stop, max(frets), frets, force * gain, "v", slot)
         else:
             # No matching recorded chord: brush the actual fretted pitches.
             # Never substitute a similar major chord for a minor one.
@@ -135,7 +189,7 @@ class Player:
             speed = u(0.006, 0.010) if mode == 2 else u(0.008, 0.013)
             for j, s in enumerate(strings):
                 amp = force * (1.16 if j == 0 else 0.94) / math.sqrt(len(strings))
-                self.pick(at, stop, s, frets, amp, "^" if mode == 2 else "v")
+                self.pick(at, stop, s, frets, amp, "^" if mode == 2 else "v", slot)
                 at += speed * u(0.76, 1.21)
 
     def change(self, t, old, frets):
@@ -149,6 +203,10 @@ class Player:
             if self.r.random() < 0.25:
                 self.contact(t - 0.017, "b", "set-finger", self.U(-54, -48))
 
+    def mark_texture(self, beat, pattern):
+        if not self.textures or self.textures[-1]["pattern"] != pattern:
+            self.textures.append({"beat": beat, "pattern": pattern})
+
     def accompany(self):
         beats = self.chart["beats"]
         clock = [b["t"] for b in beats] + [self.end]
@@ -160,6 +218,7 @@ class Player:
             c = b["chord"]
             t = clock[i]
             if c == "-":
+                self.mark_texture(i, "rest")
                 i += 1
                 old = None
                 continue
@@ -201,7 +260,9 @@ class Player:
             for k, label in enumerate(mode):
                 bi = i + k // 2
                 dt = clock[bi + 1] - clock[bi]
-                at = clock[bi] + (dt * 0.5 + 0.005 if k % 2 else 0.0) + drift + self.U(-0.004, 0.004)
+                at = (
+                    clock[bi] + (dt * 0.5 + 0.005 if k % 2 else 0.0) + drift + self.U(-0.004, 0.004)
+                )
                 punch, shift = beats[bi].get("groove", [[0.58, 0], [0.42, 0]])[k % 2]
                 at += shift if k % 2 else shift * 0.46
                 if self.style == "auto" and k and label in "du" and punch < 0.15:
@@ -226,18 +287,18 @@ class Player:
                     actions.append(
                         (at + dt * 0.25 + self.U(-0.008, 0.007), "m", 0.86, None, slot + 1)
                     )
+            start_picks, start_sweeps = len(self.events), self.sweeps
             for k, (at, label, weight, low, slot) in enumerate(actions):
                 if end - at < 0.081:
                     continue
                 edge = end - self.U(0.008, 0.036)
-                next_sweep = next((u for u, lbl, *_ in actions[k + 1 :] if lbl in "Ddu"), edge)
+                next_sweep = next((u for u, lbl, *_ in actions[k + 1 :] if lbl in STROKES), edge)
                 if label in "Bima":
                     s = low if label == "B" and low else shape_map[label]
                     if s in self.last and at - self.last[s].t < 0.26:
                         s = self.r.choice([a for a in strings[-3:] if a != s])
                     force = {"B": 0.71, "i": 0.45, "m": 0.46, "a": 0.414}[label] * scale
-                    # Avoid doubling a coincident lead attack or clashing by
-                    # a semitone; the backing-only export uses this same part.
+                    # Avoid doubling a coincident lead attack or clashing by a semitone.
                     h = int(starts.searchsorted(at + 0.09)) - 1
                     if h >= 0 and label != "B":
                         lead = self.chart["melody"][h]
@@ -251,17 +312,28 @@ class Player:
                             if others:
                                 s = min(others, key=lambda q: abs(q - s))
                             weight *= 0.87
-                    self.pick(at, min(edge, next_sweep + 0.018), s, frets, force * weight, slot=slot)
+                    self.pick(
+                        at, min(edge, next_sweep + 0.018), s, frets, force * weight, slot=slot
+                    )
                     if label == "B" and mood == 0 and cell % 6 == 3:
                         self.pick(at + 0.007, edge, 2, frets, 0.31 * scale, slot=slot)
                 else:
-                    action = "Ddu".index(label)
+                    action = STROKES.index(label)
                     force = [0.855, 0.648, 0.384][action] * scale
                     if mode == "D":
                         force *= 0.86
                     if action == 2:
                         next_sweep = min(next_sweep, at + span * 0.21)
                     self.sweep(c, frets, at, min(edge, next_sweep), action, force * weight, slot)
+            # Report the gestures actually played. Labels never drive the player.
+            slots = [n.slot for n in self.events[start_picks:] if n.kind == "p"]
+            if self.sweeps > start_sweeps:
+                texture = "mix" if slots else "brush"
+            elif slots:
+                texture = "roll" if len(set(slots)) < len(slots) else "pick"
+            else:
+                texture = "rest"
+            self.mark_texture(i, texture)
             cell += 1
             i = j
         for a in self.events:
@@ -372,6 +444,10 @@ class Player:
                         last_slip = t
             pos = 0.53 * pos + 0.47 * max(2, fret)
             self.lead.append(a)
+        # Linked notes can move their predecessor to a different string. Wait
+        # until all links are settled; preserve sung phrases and their pickups.
+        if self.instrumental and any(b.t - a.t < 0.25 for a, b in zip(self.lead, self.lead[1:])):
+            fit_fast_solo(self.lead)
         self.events += self.lead
 
     def plan(self):

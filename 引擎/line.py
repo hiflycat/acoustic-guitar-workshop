@@ -8,17 +8,17 @@ import itertools
 
 import numpy as np
 from audio_in import SR
+from fretboard import TOP_NOTE
+from harmony import FPS, SCALE, flux, unpitched_frames
 from scipy.fft import rfft
 from scipy.ndimage import gaussian_filter1d, maximum_filter1d
 from scipy.signal import find_peaks
-
-from harmony import FPS, SCALE, flux
 
 STEP = 0.015
 PITCHES = np.arange(40, 97)
 
 
-def harmonic_map(wave, t, offset, voice):
+def harmonic_map(wave, t, offset, voice, *, solo=False):
     # Sub-semitone harmonic combs, with a penalty for missing fundamentals.
     width = 1024 if voice else 1536
     nfft = 4096
@@ -31,7 +31,8 @@ def harmonic_map(wave, t, offset, voice):
     audible = bins < nfft // 2
     bins = bins.clip(1, nfft // 2)
     weights = np.array(
-        [1.0, 0.78, 0.62, 0.52, 0.38, 0.30] if voice else [1.0, 0.64, 0.49, 0.38, 0.26, 0.19], dtype="f"
+        [1.0, 0.78, 0.62, 0.52, 0.38, 0.30] if voice else [1.0, 0.64, 0.49, 0.38, 0.26, 0.19],
+        dtype="f",
     )
     blocks, levels = [], []
     for i in range(0, len(t), 384):
@@ -43,6 +44,15 @@ def harmonic_map(wave, t, offset, voice):
             # Strong upper partials need not share the fundamental's detuning.
             # Collect their evidence before tracing the octave-continuous line.
             partials = partials.max(2) ** 0.87
+            if solo:
+                # For a lone instrument a strong second partial does not make
+                # the melody an octave higher. Require a sounding fundamental.
+                fundamental = partials[:, :, 0]
+                harmonics = partials[:, :, 1:] @ weights[1:]
+                sal = 1.36 * fundamental + np.minimum(harmonics, 1.6 * fundamental)
+                sal += 0.22 * np.minimum(fundamental, partials[:, :, 1])
+                blocks.append(sal)
+                continue
             sal = partials @ weights + 0.85 * partials[:, :, 0]
             sal += 0.51 * np.minimum(partials[:, :, 0], partials[:, :, 1])
             joined = sal.copy()
@@ -81,28 +91,34 @@ def reinforce(sal, t, grid, loud):
         valid = (loc >= 0) & (loc < count)
         loc = loc.clip(0, count - 1)
         kernel += (
-            sim[loc[:, None], loc[None, :]] * (valid[:, None] * valid[None, :]) * (1.0 - abs(j) * 0.17)
+            sim[loc[:, None], loc[None, :]]
+            * (valid[:, None] * valid[None, :])
+            * (1.0 - abs(j) * 0.17)
         )
     mag = np.sqrt(kernel.diagonal() + 1.0e-7)
     kernel /= mag[:, None] * mag[None, :]
     kernel[np.abs(row[:, None] - row[None, :]) < 5] = 0
     strength = np.clip((kernel - 0.495) / 0.22, 0, 1) ** 1.2
     conf = strength.max(1)
-    alt = (strength / (strength.sum(1, keepdims=True) + 1e-7)) @ (sal[index] * energy[:, None]).reshape(
-        count, -1
-    )
+    alt = (strength / (strength.sum(1, keepdims=True) + 1e-7)) @ (
+        sal[index] * energy[:, None]
+    ).reshape(count, -1)
     alt = gaussian_filter1d(alt.reshape(len(index), -1), 0.77, axis=0)
-    target = np.interp(t, grid, np.arange(count + 1) * freq).round().astype(int).clip(0, len(index) - 1)
+    target = (
+        np.interp(t, grid, np.arange(count + 1) * freq).round().astype(int).clip(0, len(index) - 1)
+    )
     alpha = 0.76 * conf[target // freq, None] * np.clip((loud + 29) / 9.0, 0.0, 1.0)[:, None]
     alt = alt[target]
     alpha *= np.minimum(1.0, alt.max(1, keepdims=True) / 0.8)
-    return sal + alpha * (alt * sal.max(1, keepdims=True) / (alt.max(1, keepdims=True) + 1e-6) - sal)
+    return sal + alpha * (
+        alt * sal.max(1, keepdims=True) / (alt.max(1, keepdims=True) + 1e-6) - sal
+    )
 
 
-def follow(wave, t, key, offset, voice, grid, compensation=0.0):
+def follow(wave, t, key, offset, voice, grid, compensation=0.0, *, solo=False):
     # Monophonic autocorrelation strengthens reliable voiced frames. A strong
     # harmonic series can still carry an instrumental solo over other strings.
-    sal, lev = harmonic_map(wave, t, offset, voice)
+    sal, lev = harmonic_map(wave, t, offset, voice, solo=solo)
     sal /= sal.max(1, keepdims=True) + 1e-6
     sal = gaussian_filter1d(sal, 1.25, axis=0)
     p = PITCHES[None, :]
@@ -130,16 +146,19 @@ def follow(wave, t, key, offset, voice, grid, compensation=0.0):
             phase = np.mean(np.exp(2j * np.pi * pitch[strong]))
             pitch -= np.clip(np.angle(phase) / (2 * np.pi), -0.23, 0.23) * min(1, abs(phase) * 4.5)
         mask = np.exp(-0.5 * ((pitch[:, None] - p) / 0.66) ** 2) * strength[:, None]
-        sal += 0.68 * mask + 0.125 * np.maximum(np.roll(mask, 12, axis=1), np.roll(mask, -12, axis=1))
+        sal += 0.68 * mask + 0.125 * np.maximum(
+            np.roll(mask, 12, axis=1), np.roll(mask, -12, axis=1)
+        )
         sal -= 0.02 * np.maximum(0, 45 - p) + 0.024 * np.maximum(0, p - 79)
         sal += 0.294 * tonal
     else:
         # Suppress lower chord tones and subharmonics when following a lead.
-        sal *= np.interp(
-            p,
-            [40, 46, 51, 56, 62, 67, 73, 82, 88],
-            [0.30, 0.46, 0.65, 0.92, 1.0, 1.10, 1.08, 0.96, 0.92],
-        )
+        if not solo:
+            sal *= np.interp(
+                p,
+                [40, 46, 51, 56, 62, 67, 73, 82, 88],
+                [0.30, 0.46, 0.65, 0.92, 1.0, 1.10, 1.08, 0.96, 0.92],
+            )
         sal += 0.130 * tonal
     # Dynamic-programming contour. Silence competes with every note, so pitch
     # never has to be invented when a phrase pauses or only drums are present.
@@ -222,11 +241,28 @@ def attacks(wave, t):
     right = maximum_filter1d(amp, 10, origin=-5)
     valley = maximum_filter1d(np.minimum(left, right) - amp, 6, origin=2)
     weight = np.clip(0.69 * accent + 0.039 * np.clip(valley, 0, 14), 0, 1)
-    return accent, valley, weight
+    return accent, valley, weight, amp
 
 
-def segments(wave, t, seq, loud, voice, grid, f0=None):
-    accent, dip, attack = attacks(wave, t)
+def vowel_change(wave, at):
+    """Compare the timbre 75 ms either side of an attack within a held note."""
+    centers = np.rint((at + np.array([-5, 5]) * STEP) * SR).astype(int)
+    frames = wave[centers[:, None] + np.arange(-256, 256)]
+    spectrum = abs(rfft(frames * np.hanning(512))) ** 2
+    # Pool neighbouring bins so vibrato alone barely moves the envelope.
+    bands = np.sqrt(np.add.reduceat(spectrum, np.arange(0, 257, 12), axis=1))
+    bands /= np.linalg.norm(bands, axis=1, keepdims=True) + 1e-9
+    return np.linalg.norm(bands[0] - bands[1])
+
+
+def segments(wave, t, seq, loud, voice, grid, f0=None, *, solo=False):
+    accent, dip, attack, amp = attacks(wave, t)
+    if solo:
+        # The pitch window spans both sides of some short instrumental rests.
+        floor = max(np.percentile(amp, 95), amp.max() - 20) - 46
+        for a, b, silent in runs(amp < floor):
+            if silent and b - a >= 4:
+                seq[a:b] = 0
     sec = float(np.median(np.diff(grid)))
     timing = np.sort(np.concatenate([grid[:-1] + np.diff(grid) * i / 4 for i in range(4)]))
     step = int(np.clip(round(sec * 0.15 / STEP), 7, 11))
@@ -272,6 +308,16 @@ def segments(wave, t, seq, loud, voice, grid, f0=None):
                 yes = (attack[i] > (0.39 if on_grid else 0.54) and level > 0.14) or (
                     level > 0.30 and dip[i] > 2.7 and on_grid
                 )
+                # In a long, continuous vowel the loudest transient may just
+                # be vibrato. Only examine existing attacks within that pitch.
+                if (
+                    (b - a) * STEP >= 2
+                    and a + 7 <= i < b - 7
+                    and dip[i] < 2.7
+                    and np.all(abs(f0[i - 5 : i + 6] - n) < 1)
+                ):
+                    change = vowel_change(wave, t[i])
+                    yes = (yes and change > 0.10) or (on_grid and level > 0.30 and change > 0.40)
                 # A short reset of voicing or a scoop into a repeated vowel
                 # can be audible without a large energy dip. Require both a
                 # transient and a local recovery to the original pitch.
@@ -315,7 +361,14 @@ def segments(wave, t, seq, loud, voice, grid, f0=None):
                     cue = last[5]
                     out.pop()
             out.append(
-                [max(0.006, start), stop, int(n), float(vel), "voice" if voice else "instrument", cue]
+                [
+                    max(0.006, start),
+                    stop,
+                    int(n),
+                    float(vel),
+                    "voice" if voice else "instrument",
+                    cue,
+                ]
             )
     return out
 
@@ -362,6 +415,14 @@ def register(notes):
     if not notes:
         return
     source = np.array([n[2] for n in notes], int)
+    if all(n[4] == "instrument" for n in notes):
+        # Keep the entire solo in its recorded octave if playable. Move a
+        # high run down together rather than folding just its top notes.
+        for drop in (0, 12, 24):
+            if source.min() - drop >= 40 and source.max() - drop <= TOP_NOTE:
+                for note in notes:
+                    note[2] -= drop
+                return
     cand = source[:, None] + np.array([-24, -12, 0, 12, 24])[None, :]
     intrinsic = 0.0018 * (cand - 61) ** 2 + 0.18 * (source[:, None] != cand)
     intrinsic += 15.0 * ((cand < 46) | (cand > 75)) + 0.35 * ((cand < 49) | (cand > 73))
@@ -380,6 +441,37 @@ def register(notes):
     for i in reversed(range(len(notes))):
         notes[i][2] = int(cand[i, j])
         j = route[i - 1][j] if i else j
+
+
+def sustain_solo(notes, grid, loud, beats):
+    """Re-pluck a still sounding instrument on the pulse; leave vowels alone."""
+    changes = np.array(
+        [False] + [left["chord"] != right["chord"] for left, right in itertools.pairwise(beats)]
+    )
+    pulses = grid[:-1]
+    result = []
+    for n in notes:
+        a, b, m, velocity, source, cue = n
+        if source == "instrument" and b - a > 2.0 and velocity >= 0.54:
+            initial = np.median(loud[round(a / STEP) : round((a + 0.30) / STEP)])
+            while b - a > 2.0:
+                indices = np.flatnonzero((pulses >= a + 0.86) & (pulses <= min(b - 0.55, a + 2.55)))
+                if not len(indices):
+                    break
+                moves = indices[changes[indices]]
+                if len(moves):
+                    at = float(pulses[moves[0]])
+                elif b - a <= 3.10:
+                    break
+                else:
+                    at = float(pulses[indices[np.argmin(abs(pulses[indices] - a - 2.15))]])
+                k = round(at / STEP)
+                if np.median(loud[k - 5 : k + 8]) < max(-15, initial - 8):
+                    break
+                result.append([a, at, m, velocity, source, cue])
+                a, velocity, cue = at, 0.92 * n[3], 0.35
+        result.append([a, b, m, velocity, source, cue])
+    return result
 
 
 def extract(mix, stems, beats, key, offset, duration):
@@ -402,16 +494,21 @@ def extract(mix, stems, beats, key, offset, duration):
             if n or ((b - a) * STEP < 2.9 and a and b < len(vo)):
                 avoid[a:b] = True
         avoid = maximum_filter1d(avoid, size=24)
+    inst_level = None
     if not avoid.all():
         inst = stems["other"] + stems["piano"] + stems["guitar"] if stems else mix
         if np.std(inst) < 0.03 * np.std(mix) and not notes:
             inst = mix
         if np.std(inst) > 0.018 * np.std(mix):
-            mel, vol, _ = follow(inst, t, key, offset, False, grid, compensation)
+            solo = not notes
+            mel, vol, _ = follow(inst, t, key, offset, False, grid, compensation, solo=solo)
+            if solo:
+                inst_level = vol - compensation
+            avoid |= unpitched_frames(beats, t)
             mel[avoid | (np.interp(t, grid[:-1], level) < -47)] = 0
             mel = deglitch(mel, False)
             mel[avoid] = 0
-            notes.extend(segments(inst, t, mel, vol, False, grid))
+            notes.extend(segments(inst, t, mel, vol, False, grid, solo=solo))
     notes.sort()
     clean = []
     for i, n in enumerate(notes):
@@ -429,12 +526,14 @@ def extract(mix, stems, beats, key, offset, duration):
             continue
         clean.append(n)
     register(clean)
+    if inst_level is not None:
+        clean = sustain_solo(clean, grid, inst_level, beats)
     return [
         {
             "t": round(float(a), 5),
             "end": round(float(b), 5),
             "midi": m,
-            "velocity": round(v, 3),
+            "velocity": round(float(v), 3),
             "source": r,
             "attack": round(cue, 3),
         }
